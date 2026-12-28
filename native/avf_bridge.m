@@ -350,7 +350,7 @@ void bc_avf_job_cancel(uint64_t token) {
     pthread_mutex_unlock(&g_reg_mu);
 }
 
-int32_t bc_avf_job_is_cancelled(uint64_t token) {
+static int32_t bc_avf_job_is_cancelled(uint64_t token) {
     if (token == 0) return 0;
     uint32_t slot = (uint32_t)(token & 0xFFu);
     uint64_t gen = token >> 8;
@@ -945,12 +945,12 @@ void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t cou
         __weak BCPreviewPage *weakPage = page;
         [page.generator generateCGImagesAsynchronouslyForTimes:requests completionHandler:
             ^(CMTime requested, CGImageRef image, CMTime actual, AVAssetImageGeneratorResult result, NSError *error) {
-                (void)actual; (void)error;
+                (void)actual;
                 @autoreleasepool {
                     BCPreviewPage *target = weakPage;
                     if (target) {
                         // Some HEVC edit lists fail individual batched seeks (-11821).
-                        // Retry only those requests, on this callback queue, with the original preview tolerance.
+                        // Retry only those requests, on this callback queue, with a wider 150 ms tolerance.
                         CGImageRef retryImage = NULL;
                         if (result == AVAssetImageGeneratorFailed && error.code == AVErrorDecodeFailed) {
                             @synchronized (target.generator) {
@@ -1186,7 +1186,7 @@ static AVMutableComposition *bc_build_composition(
 
 // ---------- Fast Copy (AVAssetExportPresetPassthrough only; never silently re-encodes) ----------
 
-void *bc_avf_prepare_fast_copy_session(
+static void *bc_avf_prepare_fast_copy_session(
     const void *av_url_asset,
     const BcRangeNs *ranges,
     size_t range_count,
@@ -1233,7 +1233,7 @@ void *bc_avf_prepare_fast_copy_session(
     }
 }
 
-int32_t bc_avf_session_error(
+static int32_t bc_avf_session_error(
     const void *av_export_session,
     uint8_t *err_buf,
     size_t err_cap,
@@ -1258,7 +1258,7 @@ int32_t bc_avf_session_error(
 
 // ---------- Precise Export (Frame-Accurate VideoToolbox Re-Encode) ----------
 
-int32_t bc_avf_export_precise(
+static int32_t bc_avf_export_precise(
     const void *av_url_asset,
     const BcRangeNs *ranges,
     size_t range_count,
@@ -1498,7 +1498,7 @@ int32_t bc_avf_export_precise(
 
 // ---------- Private Staging Dir & RENAME_EXCL Publication ----------
 
-int32_t bc_avf_create_stage_dir(
+static int32_t bc_avf_create_stage_dir(
     const uint8_t *dst_bytes, size_t dst_len,
     uint8_t *out_dir, size_t out_cap, size_t *out_len
 ) {
@@ -1540,7 +1540,7 @@ int32_t bc_avf_create_stage_dir(
     return BC_OK;
 }
 
-void bc_avf_cleanup_stage_dir(
+static void bc_avf_cleanup_stage_dir(
     const uint8_t *dir_bytes, size_t dir_len,
     const uint8_t *file_bytes, size_t file_len
 ) {
@@ -1593,7 +1593,7 @@ int32_t bc_avf_matches_identity(
     return match;
 }
 
-int32_t bc_avf_file_size(const uint8_t *path_bytes, size_t path_len, uint64_t *out_size) {
+static int32_t bc_avf_file_size(const uint8_t *path_bytes, size_t path_len, uint64_t *out_size) {
     if (!out_size) return BC_ERR_ARG;
     *out_size = 0;
     char *p = bc_dup_cstr(path_bytes, path_len);

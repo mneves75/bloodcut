@@ -300,8 +300,18 @@ priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrit
             plan.segments.push(CutSegment { start_ns: r.start_ns, end_ns: r.end_ns, keep: true })
         }
         let fp = plan.resolve_fast_copy(keys.view_of())
-        for rr in fp.ranges {
-            write_line("SNAP req_ms=${rr.req_start_ns / 1000000u64}..${rr.req_end_ns / 1000000u64} snapped_ms=${rr.start_ns / 1000000u64}..${rr.end_ns / 1000000u64} delta_ms=-${rr.snap_delta_start_ns / 1000000u64}\n")
+        // Report the requested starts before the output union hides a collapsed cut.
+        let i = 0u64
+        while i < ranges.len() {
+            let start = ranges[i].start_ns
+            let snapped = nearest_keyframe_before(keys.view_of(), start)
+            let end = ranges[i].end_ns
+            i += 1u64
+            while i < ranges.len() && ranges[i].start_ns == end {
+                end = ranges[i].end_ns
+                i += 1u64
+            }
+            write_line("SNAP req_ms=${start / 1000000u64}..${end / 1000000u64} snapped_ms=${snapped / 1000000u64}..${end / 1000000u64} delta_ms=-${(start - snapped) / 1000000u64}\n")
         }
         if fp.cuts_collapsed > 0u64 {
             write_line("OVERLAP cuts_collapsed=${fp.cuts_collapsed} restored_ms=${fp.total_restored_ns / 1000000u64}\n")
@@ -468,7 +478,6 @@ priv fn run_bench(
 
 priv fn run_live_app(initial_file: str) -> u8 needs {
     std.sys.Stdio,
-    std.tasks.Tasks,
     AvfObjc,
     AvfShim,
     objc.AutoreleasePool,
@@ -730,6 +739,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         }
         if state.want_decode_page {
             state.want_decode_page = false
+            scene.invalidate()
             release_page(mut pages)
             state.preview_failed = false
             state.preview_ready = false
@@ -757,7 +767,9 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                 }
             }
             if state.preview_failed {
-                state.error_msg = "Could not decode cut previews."
+                state.preview_all = false
+                state.preview_ready = false
+                state.error_msg = "Could not decode cut previews. Dismiss to try again."
                 release_page(mut pages)
                 scene.invalidate()
             }
@@ -784,7 +796,6 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
-        std.tasks.PoolTasks,
         ui.WindowHost,
         ui.desktop.DesktopSys,
         ui.desktop.Host.Live,
@@ -802,7 +813,10 @@ pub fn main() -> u8 {
         }
         if args.len() >= 4u64 && (args[0] == "--export-fast" || args[0] == "--export-precise") {
             let ov = args.len() == 5u64 && args[4] == "--overwrite"
-            if args.len() != 4u64 && !ov { return 2u8 }
+            if args.len() != 4u64 && !ov {
+                std.sys.Stdio.eprintln("Expected a source, destination, ranges and optional --overwrite.")
+                return 2u8
+            }
             return run_export_cli(args[1], args[2], args[3], args[0] == "--export-fast", ov)
         }
         if args.len() >= 2u64 && args[0] == "--benchmark" {

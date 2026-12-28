@@ -130,47 +130,9 @@ int32_t bc_avf_decode_frame(
     size_t *err_len
 );
 
-// Returns a +1 retained AVAssetExportSession pointer (owned by caller) or NULL on failure.
-void *bc_avf_prepare_fast_copy_session(
-    const void *av_url_asset,
-    const BcRangeNs *ranges,
-    size_t range_count,
-    const uint8_t *tmp_path_bytes,
-    size_t tmp_path_len,
-    uint32_t container,
-    uint8_t *err_buf,
-    size_t err_cap,
-    size_t *err_len
-);
-
-int32_t bc_avf_session_error(
-    const void *av_export_session,
-    uint8_t *err_buf,
-    size_t err_cap,
-    size_t *err_len
-);
-
-// Frame-accurate VideoToolbox re-encode export.
-int32_t bc_avf_export_precise(
-    const void *av_url_asset,
-    const BcRangeNs *ranges,
-    size_t range_count,
-    const uint8_t *tmp_path_bytes,
-    size_t tmp_path_len,
-    uint32_t container,
-    uint32_t codec,
-    uint32_t audio_sample_rate,
-    uint32_t audio_channels,
-    uint64_t cancel_token,
-    uint8_t *err_buf,
-    size_t err_cap,
-    size_t *err_len
-);
-
 // Cooperative export progress/cancel handle (safe to share across threads by u64 token).
 uint64_t bc_avf_job_create(void);
 void bc_avf_job_cancel(uint64_t token);
-int32_t bc_avf_job_is_cancelled(uint64_t token);
 uint32_t bc_avf_job_progress_permille(uint64_t token);
 int32_t bc_avf_start_export_async(
     uint64_t job_token,
@@ -201,14 +163,6 @@ void bc_avf_job_wait(uint64_t token);
 void bc_avf_job_destroy(uint64_t token);
 
 // Private sibling staging dir (mkdtemp 0700) + RENAME_EXCL publication + open-time identity check.
-int32_t bc_avf_create_stage_dir(
-    const uint8_t *dst_bytes, size_t dst_len,
-    uint8_t *out_dir, size_t out_cap, size_t *out_len
-);
-void bc_avf_cleanup_stage_dir(
-    const uint8_t *dir_bytes, size_t dir_len,
-    const uint8_t *file_bytes, size_t file_len
-);
 int32_t bc_avf_stat_identity(
     const uint8_t *path_bytes, size_t path_len,
     uint64_t *out_dev, uint64_t *out_ino
@@ -216,10 +170,6 @@ int32_t bc_avf_stat_identity(
 int32_t bc_avf_matches_identity(
     const uint8_t *path_bytes, size_t path_len,
     uint64_t src_dev, uint64_t src_ino
-);
-int32_t bc_avf_file_size(
-    const uint8_t *path_bytes, size_t path_len,
-    uint64_t *out_size
 );
 int32_t bc_avf_publish_file(
     const uint8_t *tmp_bytes, size_t tmp_len,

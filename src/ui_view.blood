@@ -382,7 +382,7 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                         }
                         if s.mode is .FastCopy && sample.collapsed_in_fast_copy {
                             let c_st = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(10.0) })
-                            v.text("cd_${local_ix}", "Collapsed (kept in Fast)", c_st)
+                            v.text("cd_${local_ix}", "Collapsed · -${sample.snap_delta_ns / 1000000u64}ms", c_st)
                         } else if s.mode is .FastCopy && sample.snap_delta_ns > 0u64 {
                             let d_st = v.style(ui.Style { color: .Some(c_emerald()), font: mono_font(10.0) })
                             v.text("cd_${local_ix}", "Fast snap -${sample.snap_delta_ns / 1000000u64}ms", d_st)
@@ -498,7 +498,7 @@ priv fn draw_footer(s: StudioState, mut v: ui.View<AppMsg>) {
             let m_lbl = if r.mode is .FastCopy { "Fast Copy" } else { "Precise Export" }
             let warn = if r.hdr_downconverted { " · HDR→SDR" } else { "" }
             let aud = if r.extra_audio_tracks_dropped > 0u32 { " · ${r.extra_audio_tracks_dropped} extra audio dropped" } else { "" }
-            let snap = if r.mode is .FastCopy { " · Δ -${r.max_snap_delta_ns / 1000000u64}ms · ${r.cuts_collapsed} collapsed · +${r.total_restored_ns / 1000000u64}ms" } else { "" }
+            let snap = if r.mode is .FastCopy { " · max Δ -${r.max_snap_delta_ns / 1000000u64}ms · ${r.cuts_collapsed} collapsed · +${r.total_restored_ns / 1000000u64}ms restored" } else { "" }
             v.text_box("rcpt", "${m_lbl} · ${format_timecode_ns(r.output_dur_ns)} · ${r.elapsed_ms}ms · ${format_bytes_mb(r.output_bytes)} (${pct}%)${snap}${warn}${aud}", .Fill, .Hug, fast_st)
             v.button_box("reveal", "Reveal in Finder", .Hug, .Hug, btn_st, .RevealLastExport)
             v.button_box("rcpt_x", "Close", .Hug, .Hug, btn_st, .DismissReceipt)
@@ -506,7 +506,7 @@ priv fn draw_footer(s: StudioState, mut v: ui.View<AppMsg>) {
             if s.mode is .FastCopy {
                 let fp = s.plan.resolve_fast_copy(s.media.keyframes_ns.view_of())
                 let ov = if fp.total_restored_ns > 0u64 {
-                    " · ${fp.cuts_collapsed} cut(s) collapsed (+${fp.total_restored_ns / 1000000u64}ms restored)"
+                    " · ${fp.cuts_collapsed} collapsed · +${fp.total_restored_ns / 1000000u64}ms restored"
                 } else {
                     ""
                 }

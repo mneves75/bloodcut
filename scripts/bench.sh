@@ -9,7 +9,11 @@ cd "$ROOT"
 "$ROOT/scripts/fixtures.sh" --full
 "$ROOT/scripts/build-app.sh"
 OUT="$(mktemp -d "$ROOT/.scratch/bench.XXXXXX")"
-echo "Benchmark output: $OUT"
+if [[ "${1:-}" == "--keep" ]]; then
+  echo "Benchmark output: $OUT"
+else
+  trap '/usr/bin/trash "$OUT"' EXIT
+fi
 
 echo "=== PROBE ==="
 "$APP" --probe "$FIX/sample_1080p_h264.mp4"
@@ -76,6 +80,11 @@ for mode in ["--export-fast", "--export-precise"]:
         result = subprocess.run([app, mode, source, alias, "0-1000", "--overwrite"], capture_output=True)
         assert result.returncode == 2 and alias.samefile(source), (mode, link, result)
         alias.unlink()
+
+collapsed = Path(out) / "collapsed.mp4"
+receipt = subprocess.check_output([app, "--export-fast", source, collapsed, "0-2500,3500-4600"], text=True)
+assert "req_ms=3500..4600 snapped_ms=2000..4600 delta_ms=-1500" in receipt, receipt
+assert "max_snap_ms=1500 cuts_collapsed=1 restored_ms=1000" in receipt, receipt
 
 # A split with no gap is observationally equivalent to one continuous request.
 for split in [1, 700, 1999]:

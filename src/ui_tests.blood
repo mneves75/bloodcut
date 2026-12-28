@@ -102,12 +102,18 @@ test "headless studio UI switches modes, splits, toggles cuts, pages >12 cuts, a
     assert s.want_paste_path
 
     // Error banner displays and dismisses cleanly.
-    s.error_msg = "corrupt container"
+    s.preview_all = true
+    s.preview_failed = true
+    s.error_msg = "Could not decode cut previews."
+    assert !s.is_preview_active()
     w.invalidate()
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, bloodcut.draw_studio)
     let dis_id = ui.key("root").child("error_banner").child("err_dismiss")
     w.input_with(mut s, .Activate { id: dis_id }, bloodcut.draw_studio, bloodcut.update_studio)
     assert s.error_msg.is_empty()
+    assert !s.preview_failed && !s.preview_all
+    w.input_with(mut s, .Activate { id: prev_all_id }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.is_preview_active()
 }
 
 test "shared hover hit-test matches 2-column compact and 3-column desktop deck layouts" {
