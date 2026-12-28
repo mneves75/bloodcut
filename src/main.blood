@@ -1,0 +1,335 @@
+namespace bloodcut
+
+@derive(Copy, Eq)
+priv enum SpikeMsg {
+    Quit
+}
+
+@derive(Copy)
+priv struct SpikeState {
+    pub main_slot: ui.ExternalSlot
+    pub cut_slots: [ui.ExternalSlot; 4]
+    pub thumbs: [ui.ImageId; 6]
+    pub frame_idx: u64
+}
+
+priv fn draw_spike(s: SpikeState, mut v: ui.View<SpikeMsg>) {
+    let bg = ui.Color.srgb(17u8, 18u8, 20u8, 1.0)
+    let surf = ui.Color.srgb(24u8, 26u8, 30u8, 1.0)
+    let bdr = ui.Color.srgb(45u8, 49u8, 57u8, 1.0)
+    let root_st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.all(16.0) })
+    let card_st = v.style(ui.Style { bg: .Some(surf), border_w: 1.0, border: .Some(bdr), pad: ui.Insets.all(8.0), radius: 6.0 })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+        v.text("hdr", "BloodCut Feasibility Spike — Visible Retina Preview (frame ${s.frame_idx})", ui.StyleId.none())
+        v.row("stage", ui.Box { gap: 12.0 }) { mut v =>
+            v.col("main", ui.Box { w: .Fixed(640.0), gap: 6.0, style: card_st }) { mut v =>
+                v.image("main_img", ui.Size { w: 624.0, h: 351.0 }, ui.ImageId.external(s.main_slot))
+                v.text("main_lbl", "Main Stage (4K HEVC -> External Slot 1)", ui.StyleId.none())
+            }
+            v.col("cuts", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
+                v.text("cuts_lbl", "Simultaneous Cut Hover-Preview (Slots 2..5)", ui.StyleId.none())
+                v.row("cuts_r1", ui.Box { gap: 8.0 }) { mut v =>
+                    v.image("c0", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[0]))
+                    v.image("c1", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[1]))
+                }
+                v.row("cuts_r2", ui.Box { gap: 8.0 }) { mut v =>
+                    v.image("c2", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[2]))
+                    v.image("c3", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[3]))
+                }
+            }
+        }
+        v.row("strip", ui.Box { gap: 6.0, style: card_st }) { mut v =>
+            for i in 0..6u64 {
+                v.image("th_${i}", ui.Size { w: 196.0, h: 110.0 }, s.thumbs[i])
+            }
+        }
+    }
+}
+
+priv fn on_spike(mut _s: SpikeState, move _msg: SpikeMsg, move cmds: ui.Cmds<SpikeMsg>) -> ui.Cmds<SpikeMsg> {
+    cmds.quit()
+    move cmds
+}
+
+priv fn parse_u64_arg(s: str) -> u64 {
+    std.num.parse_u64(s) catch { _ => 0u64 }
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn run_probe(path: str) -> u8 needs {
+    std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc
+} {
+    let sess = MediaSession.open(path) catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR (${code}): ${message}")
+            return 2u8
+        }
+    }
+    defer sess.close()
+    let kfs = sess.scan_keyframes() catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR keyframes (${code}): ${message}")
+            return 2u8
+        }
+    }
+    let sils = sess.detect_silences(-35.0, 500000000u64) catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR silences (${code}): ${message}")
+            return 2u8
+        }
+    }
+    let info = sess.info
+    let line = "OK codec=${codec_name(info.codec)} container=${container_name(info.container)} ${info.width}x${info.height} fps=${info.fps_num}/${info.fps_den} dur_ms=${info.duration_ns / 1000000u64} bytes=${info.file_size_bytes} audio=${info.has_audio} keyframes=${kfs.len()} silences=${sils.len()}\n"
+    write_line(line)
+    let kf_s = "KF_MS:"
+    for kf in kfs {
+        kf_s.push(" ${kf / 1000000u64}")
+    }
+    kf_s.push("\n")
+    write_line(kf_s)
+    for sl in sils {
+        let sline = "SILENCE_MS: ${sl.start_ns / 1000000u64}..${sl.end_ns / 1000000u64}\n"
+        write_line(sline)
+    }
+    0u8
+}
+
+priv fn find_snap_kf_before(kfs: [u64], t_ns: u64) -> u64 {
+    let best: u64 = 0u64
+    for kf in kfs {
+        if kf <= t_ns { best = kf }
+    }
+    best
+}
+
+priv fn parse_ranges_csv(spec: str, dur_ns: u64) -> Vec<BcRangeNs> {
+    let out: Vec<BcRangeNs> = []
+    for part in spec.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() { continue }
+        let bounds = trimmed.split("-")
+        if bounds.len() == 2u64 {
+            let a_ms = parse_u64_arg(bounds[0])
+            let b_ms = parse_u64_arg(bounds[1])
+            let a_ns = a_ms * 1000000u64
+            let b_ns = std.num.min<u64>(b_ms * 1000000u64, dur_ns)
+            if b_ns > a_ns {
+                out.push(BcRangeNs { start_ns: a_ns, end_ns: b_ns })
+            }
+        }
+    }
+    out
+}
+
+priv fn run_export(src: str, dst: str, spec: str, fast: bool) -> u8 needs {
+    std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc, objc.BlockRuntime
+} {
+    let sess = MediaSession.open(src) catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR open (${code}): ${message}")
+            return 2u8
+        }
+    }
+    defer sess.close()
+    let raw_ranges = parse_ranges_csv(spec, sess.info.duration_ns)
+    if raw_ranges.len() == 0u64 {
+        std.sys.Stdio.eprintln("ERROR: invalid ranges")
+        return 2u8
+    }
+    let use_ranges: Vec<BcRangeNs> = []
+    if fast {
+        let kfs = sess.scan_keyframes() catch {
+            MediaError { code, message } => {
+                std.sys.Stdio.eprintln("ERROR kf (${code}): ${message}")
+                return 2u8
+            }
+        }
+        for r in raw_ranges {
+            let snapped_s = find_snap_kf_before(kfs.view_of(), r.start_ns)
+            let delta_ms = (r.start_ns - snapped_s) / 1000000u64
+            write_line("SNAP start_req_ms=${r.start_ns / 1000000u64} snapped_ms=${snapped_s / 1000000u64} delta_ms=-${delta_ms}\n")
+            use_ranges.push(BcRangeNs { start_ns: snapped_s, end_ns: r.end_ns })
+        }
+        let stats = sess.export_fast_copy(use_ranges.view_of(), dst, 0u64, 1u64) catch {
+            MediaError { code, message } => {
+                std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
+                return 3u8
+            }
+        }
+        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} fallback=${stats.used_packet_fallback}\n")
+        0u8
+    } else {
+        let stats = sess.export_precise(raw_ranges.view_of(), dst, 0u64, 1u64) catch {
+            MediaError { code, message } => {
+                std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
+                return 3u8
+            }
+        }
+        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes}\n")
+        0u8
+    }
+}
+
+priv fn run_bench(path: str, shot_path: str) -> u8 needs {
+    std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc, ui.WindowHost
+} {
+    let sess = MediaSession.open(path) catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR open (${code}): ${message}")
+            return 2u8
+        }
+    }
+    defer sess.close()
+    let dur = sess.info.duration_ns
+
+    let sh = ui.Window.open(1280.0, 760.0, "BloodCut Spike", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("ERROR: failed to open Retina window")
+        return 4u8
+    }
+    defer sh.close()
+
+    // 1. Live thumbnail strip generation (12 thumbnails)
+    let t_th0 = std.perf.now_ns()
+    let img_ids: [ui.ImageId; 6] = [
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+    ]
+    for i in 0..12u64 {
+        let ts = (dur * i) / 12u64
+        let f = sess.decode_frame(ts, false, 192u32, 108u32) catch {
+            MediaError { code: _, message } => {
+                std.sys.Stdio.eprintln("ERROR thumb: ${message}")
+                return 5u8
+            }
+        }
+        if i < 6u64 {
+            img_ids[i] = sh.upload_image(f.bgra.view_of(), f.width.to_u64(), f.height.to_u64())
+        }
+    }
+    let thumb_ms = (std.perf.now_ns() - t_th0) / 1000000u64
+
+    let main_slot = ui.ExternalSlot { raw: 1u32 }
+    let cut_slots: [ui.ExternalSlot; 4] = [
+        ui.ExternalSlot { raw: 2u32 },
+        ui.ExternalSlot { raw: 3u32 },
+        ui.ExternalSlot { raw: 4u32 },
+        ui.ExternalSlot { raw: 5u32 },
+    ]
+    let state = SpikeState { main_slot, cut_slots, thumbs: img_ids, frame_idx: 0u64 }
+    let scene = ui.Scene.open<SpikeMsg>(64, 1280.0, 760.0)
+    let text = ui.OutlineText { advance: 8.0 }
+
+    // 2. Scrub latency (20 seek+decode+upload+present cycles)
+    let scrub_total_ns: u64 = 0u64
+    let scrub_max_ns: u64 = 0u64
+    for i in 0..20u64 {
+        let t0 = std.perf.now_ns()
+        let ts = (dur * (i * 3u64 % 20u64)) / 20u64
+        let f = sess.decode_frame(ts, false, 640u32, 360u32) catch {
+            MediaError { code: _, message } => {
+                std.sys.Stdio.eprintln("ERROR scrub: ${message}")
+                return 5u8
+            }
+        }
+        let _ = sh.upload_external(main_slot, f.bgra.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
+        state.frame_idx = i
+        let kind = scene.step_with(state, mut sh, text, draw_spike)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+        let dt = std.perf.now_ns() - t0
+        scrub_total_ns += dt
+        if dt > scrub_max_ns { scrub_max_ns = dt }
+    }
+
+    // 3. Pre-decode 4 simultaneous cut preview tiles (8 frames each @ 260x146)
+    let cut_frames: Vec<DecodedFrame> = []
+    for c in 0..4u64 {
+        let center = (dur * (c + 1u64)) / 5u64
+        for k in 0..8u64 {
+            let off = k * 120000000u64
+            let ts = if center + off < dur { center + off } else { dur - 1000000u64 }
+            let f = sess.decode_frame(ts, false, 260u32, 146u32) catch {
+                MediaError { code: _, message } => {
+                    std.sys.Stdio.eprintln("ERROR tile: ${message}")
+                    return 5u8
+                }
+            }
+            cut_frames.push(f)
+        }
+    }
+
+    // 4. Simultaneous 4-cut hover-to-preview upload+present throughput (60 frames)
+    let t_p0 = std.perf.now_ns()
+    for fr in 0..60u64 {
+        let kf = fr % 8u64
+        for c in 0..4u64 {
+            let idx = c * 8u64 + kf
+            let fv = cut_frames.get_view(idx)
+            if fv is .Some(df) {
+                let _ = sh.upload_external(cut_slots[c], df.bgra.view_of(), df.width.to_u64(), df.height.to_u64(), ui.PixelOrder.Bgra8)
+            }
+        }
+        state.frame_idx = fr
+        scene.invalidate()
+        let kind = scene.step_with(state, mut sh, text, draw_spike)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+    }
+    let prev_ms = (std.perf.now_ns() - t_p0) / 1000000u64
+    let px = sh.pixel_size()
+    let rss_mb = AvfShim.process_rss_bytes() / (1024u64 * 1024u64)
+
+    if !shot_path.is_empty() {
+        let _ = sh.screenshot(shot_path)
+    }
+
+    let scrub_mean_ms = (scrub_total_ns / 20u64) / 1000000u64
+    let scrub_max_ms = scrub_max_ns / 1000000u64
+    let report = "BENCH pixel=${px.w}x${px.h} rss_mb=${rss_mb} thumb12_ms=${thumb_ms} scrub_mean_ms=${scrub_mean_ms} scrub_max_ms=${scrub_max_ms} preview4x60_ms=${prev_ms}\n"
+    write_line(report)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        ui.WindowHost,
+        AvfObjc,
+        AvfShim,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.BlockSys,
+        objc.DarwinAutoreleasePool,
+        objc.DarwinArc,
+        objc.DarwinBlockRuntime,
+    } {
+        let args = std.os.args()
+        if args.len() >= 2u64 && args[0] == "--probe" {
+            return run_probe(args[1])
+        }
+        if args.len() >= 4u64 && args[0] == "--export-fast" {
+            return run_export(args[1], args[2], args[3], true)
+        }
+        if args.len() >= 4u64 && args[0] == "--export-precise" {
+            return run_export(args[1], args[2], args[3], false)
+        }
+        if args.len() >= 2u64 && args[0] == "--benchmark" {
+            let shot = if args.len() >= 4u64 && args[2] == "--screenshot" { args[3] } else { "" }
+            return run_bench(args[1], shot)
+        }
+        std.sys.Stdio.eprintln("usage: bloodcut --probe <file> | --export-fast <src> <dst> <a-b,...> | --export-precise <src> <dst> <a-b,...> | --benchmark <file> [--screenshot <png>]")
+        1u8
+    }
+}
