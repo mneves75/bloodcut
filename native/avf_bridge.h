@@ -18,6 +18,7 @@ extern "C" {
 #define BC_ERR_SAME_FILE -7
 #define BC_ERR_IO -8
 #define BC_ERR_EXISTS -9
+#define BC_ERR_OVERFLOW -10
 
 #define BC_CODEC_UNKNOWN 0u
 #define BC_CODEC_H264 1u
@@ -35,6 +36,7 @@ extern "C" {
 #define BC_MAX_SILENCES 1024u
 #define BC_MAX_SEGMENTS 4096u
 #define BC_MAX_DIM 16384u
+#define BC_MAX_DURATION_NS (86400ULL * 7ULL * 1000000000ULL)
 
 typedef struct BcMediaInfo {
     uint64_t duration_ns;
@@ -61,6 +63,17 @@ typedef struct BcRangeNs {
     uint64_t start_ns;
     uint64_t end_ns;
 } BcRangeNs;
+
+int32_t bc_avf_preflight_source(
+    const uint8_t *path_bytes,
+    size_t path_len,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+);
+
+// Returns a +1 retained NSDictionary forbidding all external media references.
+void *bc_avf_forbid_refs_options(void);
 
 int32_t bc_avf_probe_asset(
     const void *av_url_asset,
@@ -162,6 +175,7 @@ int32_t bc_avf_job_is_cancelled(uint64_t token);
 uint32_t bc_avf_job_progress_permille(uint64_t token);
 int32_t bc_avf_start_export_async(
     uint64_t job_token,
+    const void *av_url_asset,
     const uint8_t *src_bytes, size_t src_len,
     uint64_t src_dev, uint64_t src_ino,
     const uint8_t *dst_bytes, size_t dst_len,
@@ -171,7 +185,9 @@ int32_t bc_avf_start_export_async(
     uint32_t codec,
     uint32_t audio_sample_rate,
     uint32_t audio_channels,
-    int32_t allow_overwrite
+    int32_t allow_overwrite,
+    uint64_t expected_dst_dev,
+    uint64_t expected_dst_ino
 );
 // Returns 0 = running, 1 = done (succeeded), -1 = done (failed/cancelled).
 int32_t bc_avf_job_poll(
@@ -194,6 +210,10 @@ void bc_avf_cleanup_stage_dir(
     const uint8_t *dir_bytes, size_t dir_len,
     const uint8_t *file_bytes, size_t file_len
 );
+int32_t bc_avf_stat_identity(
+    const uint8_t *path_bytes, size_t path_len,
+    uint64_t *out_dev, uint64_t *out_ino
+);
 int32_t bc_avf_matches_identity(
     const uint8_t *path_bytes, size_t path_len,
     uint64_t src_dev, uint64_t src_ino
@@ -206,7 +226,8 @@ int32_t bc_avf_publish_file(
     const uint8_t *tmp_bytes, size_t tmp_len,
     const uint8_t *dst_bytes, size_t dst_len,
     uint64_t src_dev, uint64_t src_ino,
-    int32_t allow_overwrite
+    int32_t allow_overwrite,
+    uint64_t expected_dst_dev, uint64_t expected_dst_ino
 );
 uint64_t bc_avf_process_rss_bytes(void);
 

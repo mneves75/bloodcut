@@ -38,10 +38,22 @@ test "avf bridge validates probe, exact 30/1 fps, keyframes, silences, and refus
         assert sess.info.audio_sample_rate == 48000u32
 
         let kfs = sess.scan_keyframes() catch { _ => [] }
-        assert kfs.len() >= 5u64
-        for kf in kfs {
-            assert kf < sess.info.duration_ns
+        assert kfs.len() == 6u64
+        assert kfs[0] == 0u64
+        assert kfs[1] == 2000000000u64
+        assert kfs[2] == 4000000000u64
+        assert kfs[3] == 6000000000u64
+        assert kfs[4] == 8000000000u64
+        assert kfs[5] == 10000000000u64
+
+        // Capped scan MUST return BC_ERR_OVERFLOW instead of silently truncating.
+        let ov_err: i32 = 0i32
+        try {
+            let _ = sess.scan_keyframes_with_cap(2u64)?
+        } catch {
+            bloodcut.MediaError { code, message: _ } => { ov_err = code }
         }
+        assert ov_err == bloodcut.BC_ERR_OVERFLOW
 
         // Verify explicit BGRA8 vs RGBA8 decode actually swaps R and B channels (red testsrc2 bar).
         let bgra = sess.decode_frame(0u64, true, 160u32, 90u32, bloodcut.PIXEL_BGRA8) catch { _ => { assert false; return } }
@@ -144,5 +156,117 @@ test "avf bridge refuses non-ftyp disguised mp4, remote URL, RENAME_EXCL collisi
         let stats = sess.export_fast_copy(ranges.view_of(), fresh, 0u64, false) catch { _ => { assert false; return } }
         assert stats.output_bytes > 1000u64
         assert stats.extra_audio_tracks_dropped == 0u32
+    }
+}
+
+test "avf async export blocks source inode swap, honours cancel-before-publish, and binds overwrite identity" {
+    provide {
+        std.sys.Host,
+        bloodcut.AvfObjc,
+        bloodcut.AvfShim,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.BlockSys,
+        objc.DarwinAutoreleasePool,
+        objc.DarwinArc,
+        objc.DarwinBlockRuntime,
+    } {
+        let h264 = test_fixture("sample_1080p_h264.mp4")
+        let exists = std.sys.Fs.exists(h264) catch { _ => false }
+        if !exists { return }
+
+        let dir = std.r#test.TempDir.with_prefix("bloodcut-sec-") catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close(move dir) catch { _ => () }
+
+        let base_sess = bloodcut.MediaSession.open(h264) catch { _ => { assert false; return } }
+        defer base_sess.close()
+
+        let ranges: Vec<bloodcut.BcRangeNs> = [bloodcut.BcRangeNs { start_ns: 0u64, end_ns: 2000000000u64 }]
+
+        // 1. Pre-cancelled async export leaves NO output file behind.
+        let cancel_dst = dir.join("cancelled.mp4") catch { _ => { assert false; return } }
+        let cjob = bloodcut.AvfShim.job_create()
+        assert cjob != 0u64
+        bloodcut.AvfShim.job_cancel(cjob)
+        let crc = base_sess.start_export_async(cjob, cancel_dst, ranges.view_of(), true, bloodcut.CONTAINER_MP4, false, 0u64, 0u64)
+        assert crc == bloodcut.BC_OK
+        bloodcut.AvfShim.job_wait(cjob)
+        let cob: u64 = 0u64
+        let cel: u64 = 0u64
+        let ceb: Vec<u8> = Vec.filled<u8>(bloodcut.ERR_BUF_BYTES, 0u8)
+        let cen: u64 = 0u64
+        let cpst = {
+            let es = ceb.slice_mut(0u64, bloodcut.ERR_BUF_BYTES)
+            bloodcut.AvfShim.job_poll(cjob, mut cob, mut cel, mut es, mut cen)
+        }
+        bloodcut.AvfShim.job_destroy(cjob)
+        assert cpst == -1i32
+        assert !(std.sys.Fs.exists(cancel_dst) catch { _ => true })
+
+        // 2. Identity-bound overwrite refuses when target inode changed, succeeds when inode matches.
+        let dst_id = dir.join("bound_dst.mp4") catch { _ => { assert false; return } }
+        std.sys.Fs.write(dst_id, std.bytes.of_str("first")) catch { _ => { assert false; return } }
+        let dst_b = std.bytes.of_str(dst_id)
+        let d_dev: u64 = 0u64
+        let d_ino: u64 = 0u64
+        assert bloodcut.AvfShim.stat_identity(dst_b.view_of(), mut d_dev, mut d_ino) == 1i32
+
+        // Replace dst_id with a brand-new inode (different file created after save panel closed).
+        let replacement = dir.join("replacement.mp4") catch { _ => { assert false; return } }
+        std.sys.Fs.write(replacement, std.bytes.of_str("second-keep")) catch { _ => { assert false; return } }
+        let rep_b = std.bytes.of_str(replacement)
+        assert bloodcut.AvfShim.publish_file(rep_b.view_of(), dst_b.view_of(), base_sess.info.src_dev, base_sess.info.src_ino, 1i32, 0u64, 0u64) == bloodcut.BC_OK
+
+        // Stale (d_dev, d_ino) MUST be refused with BC_ERR_EXISTS, leaving replacement intact.
+        let bjob = bloodcut.AvfShim.job_create()
+        assert base_sess.start_export_async(bjob, dst_id, ranges.view_of(), true, bloodcut.CONTAINER_MP4, true, d_dev, d_ino) == bloodcut.BC_OK
+        bloodcut.AvfShim.job_wait(bjob)
+        let bpst = {
+            let es = ceb.slice_mut(0u64, bloodcut.ERR_BUF_BYTES)
+            bloodcut.AvfShim.job_poll(bjob, mut cob, mut cel, mut es, mut cen)
+        }
+        bloodcut.AvfShim.job_destroy(bjob)
+        assert bpst == -1i32
+        assert (std.sys.Fs.read_text(dst_id) catch { _ => "" }) == "second-keep"
+
+        // Current inode matches -> overwrite succeeds.
+        let d2_dev: u64 = 0u64
+        let d2_ino: u64 = 0u64
+        assert bloodcut.AvfShim.stat_identity(dst_b.view_of(), mut d2_dev, mut d2_ino) == 1i32
+        let okjob = bloodcut.AvfShim.job_create()
+        assert base_sess.start_export_async(okjob, dst_id, ranges.view_of(), true, bloodcut.CONTAINER_MP4, true, d2_dev, d2_ino) == bloodcut.BC_OK
+        bloodcut.AvfShim.job_wait(okjob)
+        let okpst = {
+            let es = ceb.slice_mut(0u64, bloodcut.ERR_BUF_BYTES)
+            bloodcut.AvfShim.job_poll(okjob, mut cob, mut cel, mut es, mut cen)
+        }
+        bloodcut.AvfShim.job_destroy(okjob)
+        assert okpst == 1i32
+        assert cob > 1000u64
+
+        // 3. Source pathname swap between open and async export MUST fail and create no output.
+        let swap_src = dir.join("swap_src.mp4") catch { _ => { assert false; return } }
+        let _ = base_sess.export_fast_copy(ranges.view_of(), swap_src, 0u64, false) catch { _ => { assert false; return } }
+        let swap_sess = bloodcut.MediaSession.open(swap_src) catch { _ => { assert false; return } }
+        defer swap_sess.close()
+
+        let swap_new = dir.join("swap_new.mp4") catch { _ => { assert false; return } }
+        let _ = base_sess.export_fast_copy(ranges.view_of(), swap_new, 0u64, false) catch { _ => { assert false; return } }
+        let sn_b = std.bytes.of_str(swap_new)
+        let ss_b = std.bytes.of_str(swap_src)
+        assert bloodcut.AvfShim.publish_file(sn_b.view_of(), ss_b.view_of(), 0u64, 0u64, 1i32, 0u64, 0u64) == bloodcut.BC_OK
+
+        let swap_out = dir.join("swap_out.mp4") catch { _ => { assert false; return } }
+        let sjob = bloodcut.AvfShim.job_create()
+        assert swap_sess.start_export_async(sjob, swap_out, ranges.view_of(), true, bloodcut.CONTAINER_MP4, false, 0u64, 0u64) == bloodcut.BC_OK
+        bloodcut.AvfShim.job_wait(sjob)
+        let spst = {
+            let es = ceb.slice_mut(0u64, bloodcut.ERR_BUF_BYTES)
+            bloodcut.AvfShim.job_poll(sjob, mut cob, mut cel, mut es, mut cen)
+        }
+        bloodcut.AvfShim.job_destroy(sjob)
+        assert spst == -1i32
+        assert !(std.sys.Fs.exists(swap_out) catch { _ => true })
     }
 }

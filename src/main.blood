@@ -127,36 +127,98 @@ priv fn upload_cut_page_frames(mut sh: ui.Window, s: StudioState, rings: Vec<Cut
     }
 }
 
-priv fn hovered_cut_index_in(hov: ui.Id, deck_id: ui.Id, deck_cols: u64, start_ix: u64, shown: u64) -> Option<u64> {
-    for local_ix in 0..shown {
-        let r = local_ix / deck_cols
-        let card = deck_id.child("cut_row_${r}").child("cut_${local_ix}")
-        if hov == card
-            || hov == card.child("tile_${local_ix}")
-            || hov == card.child("cmeta_${local_ix}")
-            || hov == card.child("cmeta_${local_ix}").child("cr_${local_ix}")
-            || hov == card.child("cmeta_${local_ix}").child("co_${local_ix}")
-            || hov == card.child("cmeta_${local_ix}").child("ck_${local_ix}")
-            || hov == card.child("cmeta_${local_ix}").child("csp_${local_ix}")
-            || hov == card.child("cd_${local_ix}")
-        {
-            return .Some(start_ix + local_ix)
-        }
-    }
-    .None
-}
-
-priv fn hovered_cut_index(scene: ui.Scene<AppMsg>, s: StudioState) -> Option<u64> {
-    if !s.has_media { return .None }
-    let hov = scene.hovered()
-    if hov == ui.Id.none() { return .None }
+priv fn visible_cut_count(s: StudioState) -> u64 {
     let total = s.plan.proposed_cut_count()
     let start_ix = s.cut_page * MAX_PREVIEW_TILES
-    if total <= start_ix { return .None }
-    let shown = std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
-    let d1 = hovered_cut_index_in(hov, ui.key("root").child("workspace").child("cut_deck"), 3u64, start_ix, shown)
-    if d1 is .Some(_) { return d1 }
-    hovered_cut_index_in(hov, ui.key("root").child("cut_deck"), 4u64, start_ix, shown)
+    if total <= start_ix { return 0u64 }
+    std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
+}
+
+priv fn init_empty_cut_rings(shown: u64) -> Vec<CutRing> {
+    let rings: Vec<CutRing> = []
+    for _ in 0..shown {
+        rings.push(CutRing { frames: [] })
+    }
+    rings
+}
+
+priv fn ring_has_pending_work(s: StudioState, rings: Vec<CutRing>) -> bool {
+    let n = rings.len()
+    if n == 0u64 { return false }
+    if !s.preview_all {
+        if s.hovered_cut is .Some(g) {
+            let start_ix = s.cut_page * MAX_PREVIEW_TILES
+            if g >= start_ix && g - start_ix < n {
+                let lv = rings.get_view(g - start_ix)
+                if lv is .Some(ring) {
+                    return ring.frames.len() < SPLICE_FRAMES
+                }
+            }
+        }
+        return false
+    }
+    for i in 0..n {
+        let lv = rings.get_view(i)
+        if lv is .Some(ring) {
+            if ring.frames.len() < SPLICE_FRAMES { return true }
+        }
+    }
+    false
+}
+
+priv fn decode_next_ring_frames(
+    sess: MediaSession,
+    s: StudioState,
+    mut rings: Vec<CutRing>,
+    mut rr_cursor: u64,
+    budget: u64,
+    tile_w: u32,
+    tile_h: u32,
+) -> bool needs { AvfShim } {
+    let n = rings.len()
+    if n == 0u64 { return false }
+    let start_ix = s.cut_page * MAX_PREVIEW_TILES
+    let decoded_any = false
+    if !s.preview_all {
+        let .Some(g) = s.hovered_cut else { return false }
+        if g < start_ix || g - start_ix >= n { return false }
+        let local_ix = g - start_ix
+        for _ in 0..budget {
+            let k = {
+                let lv = rings.get_view(local_ix)
+                if lv is .Some(ring) { ring.frames.len() } else { SPLICE_FRAMES }
+            }
+            if k >= SPLICE_FRAMES { break }
+            let phase_ms = (k * SPLICE_WINDOW_MS) / SPLICE_FRAMES
+            let sp = splice_preview_sample(s.plan, g, phase_ms, s.mode, s.media)
+            if !sp.valid { break }
+            let f = sess.decode_frame(sp.source_ns, false, tile_w, tile_h, PIXEL_BGRA8) catch { _ => break }
+            rings[local_ix].frames.push(move f)
+            decoded_any = true
+        }
+        return decoded_any
+    }
+    let done: u64 = 0u64
+    let checked: u64 = 0u64
+    while done < budget && checked < n * budget {
+        let local_ix = rr_cursor % n
+        rr_cursor = (local_ix + 1u64) % n
+        checked += 1u64
+        let k = {
+            let lv = rings.get_view(local_ix)
+            if lv is .Some(ring) { ring.frames.len() } else { SPLICE_FRAMES }
+        }
+        if k >= SPLICE_FRAMES { continue }
+        let global_ix = start_ix + local_ix
+        let phase_ms = (k * SPLICE_WINDOW_MS) / SPLICE_FRAMES
+        let sp = splice_preview_sample(s.plan, global_ix, phase_ms, s.mode, s.media)
+        if !sp.valid { continue }
+        let f = sess.decode_frame(sp.source_ns, false, tile_w, tile_h, PIXEL_BGRA8) catch { _ => continue }
+        rings[local_ix].frames.push(move f)
+        decoded_any = true
+        done += 1u64
+    }
+    decoded_any
 }
 
 priv fn try_load_media(
@@ -279,6 +341,22 @@ priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrit
         return 2u8
     }
 
+    // Refuse same-source overwrite (including symlink/hardlink) with exit code 2 before starting async job.
+    let dst_b = std.bytes.of_str(dst)
+    if AvfShim.matches_identity(dst_b.view_of(), sess.info.src_dev, sess.info.src_ino) != 0i32 {
+        std.sys.Stdio.eprintln("ERROR export (-7): refusing to overwrite source media file")
+        return 2u8
+    }
+
+    let extra_audio: u32 = if sess.info.audio_track_count > 1u32 { sess.info.audio_track_count - 1u32 } else { 0u32 }
+    let out_cont = container_for_path(dst)
+    let job = AvfShim.job_create()
+    if job == 0u64 {
+        std.sys.Stdio.eprintln("ERROR export: failed to allocate export job")
+        return 3u8
+    }
+    defer AvfShim.job_destroy(job)
+
     if fast {
         // Build CutPlan so overlap resolution and disclosure use the exact same engine as the UI.
         let plan = CutPlan.new(meta.duration_ns)
@@ -303,22 +381,58 @@ priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrit
             write_line("OVERLAP cuts_collapsed=${fp.cuts_collapsed} restored_ms=${fp.total_restored_ns / 1000000u64}\n")
         }
         let bc = to_bc_ranges(fp.ranges.view_of())
-        let stats = sess.export_fast_copy(bc.view_of(), dst, 0u64, allow_overwrite) catch {
-            MediaError { code, message } => {
-                std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
-                return 3u8
-            }
+        let start_rc = sess.start_export_async(job, dst, bc.view_of(), true, out_cont, allow_overwrite, 0u64, 0u64)
+        if start_rc != BC_OK {
+            std.sys.Stdio.eprintln("ERROR export (${start_rc}): failed to start async export")
+            return 3u8
         }
-        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} max_snap_ms=${fp.max_snap_delta_ns / 1000000u64} cuts_collapsed=${fp.cuts_collapsed} extra_audio_dropped=${stats.extra_audio_tracks_dropped}\n")
+        AvfShim.job_wait(job)
+        let out_bytes: u64 = 0u64
+        let elapsed_ms: u64 = 0u64
+        let err_buf: Vec<u8> = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
+        let err_len: u64 = 0u64
+        let pst = {
+            let es = err_buf.slice_mut(0u64, ERR_BUF_BYTES)
+            AvfShim.job_poll(job, mut out_bytes, mut elapsed_ms, mut es, mut err_len)
+        }
+        if pst != 1i32 {
+            let n = std.num.min<u64>(err_len, ERR_BUF_BYTES)
+            let msg = if n > 0u64 {
+                std.text.from_utf8_slice(err_buf.view_of()[0..n]) catch { _ => "fast copy export failed" }
+            } else {
+                "fast copy export failed"
+            }
+            std.sys.Stdio.eprintln("ERROR export: ${msg}")
+            return 3u8
+        }
+        write_line("EXPORT mode=Fast Copy (AVAssetExportPresetPassthrough) elapsed_ms=${elapsed_ms} out_bytes=${out_bytes} src_bytes=${sess.info.file_size_bytes} max_snap_ms=${fp.max_snap_delta_ns / 1000000u64} cuts_collapsed=${fp.cuts_collapsed} extra_audio_dropped=${extra_audio}\n")
         0u8
     } else {
-        let stats = sess.export_precise(raw_ranges.view_of(), dst, 0u64, allow_overwrite) catch {
-            MediaError { code, message } => {
-                std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
-                return 3u8
-            }
+        let start_rc = sess.start_export_async(job, dst, raw_ranges.view_of(), false, out_cont, allow_overwrite, 0u64, 0u64)
+        if start_rc != BC_OK {
+            std.sys.Stdio.eprintln("ERROR export (${start_rc}): failed to start async export")
+            return 3u8
         }
-        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} hdr_downconverted=${stats.hdr_downconverted} extra_audio_dropped=${stats.extra_audio_tracks_dropped}\n")
+        AvfShim.job_wait(job)
+        let out_bytes: u64 = 0u64
+        let elapsed_ms: u64 = 0u64
+        let err_buf: Vec<u8> = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
+        let err_len: u64 = 0u64
+        let pst = {
+            let es = err_buf.slice_mut(0u64, ERR_BUF_BYTES)
+            AvfShim.job_poll(job, mut out_bytes, mut elapsed_ms, mut es, mut err_len)
+        }
+        if pst != 1i32 {
+            let n = std.num.min<u64>(err_len, ERR_BUF_BYTES)
+            let msg = if n > 0u64 {
+                std.text.from_utf8_slice(err_buf.view_of()[0..n]) catch { _ => "precise export failed" }
+            } else {
+                "precise export failed"
+            }
+            std.sys.Stdio.eprintln("ERROR export: ${msg}")
+            return 3u8
+        }
+        write_line("EXPORT mode=Precise Export (VideoToolbox) elapsed_ms=${elapsed_ms} out_bytes=${out_bytes} src_bytes=${sess.info.file_size_bytes} hdr_downconverted=${sess.info.is_hdr} extra_audio_dropped=${extra_audio}\n")
         0u8
     }
 }
@@ -470,6 +584,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
     let sess_vec: Vec<MediaSession> = Vec.new_linear<MediaSession>()
     let cut_rings: Vec<CutRing> = []
     let ring_gen_loaded: u64 = 0u64
+    let ring_rr_cursor: u64 = 0u64
     let active_job_token: u64 = 0u64
     let pending_meta: Option<PendingExportMeta> = .None
 
@@ -481,16 +596,17 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
     let open = true
 
     while open {
-        // 1. Poll window events (shorter wait while animating preview or exporting).
-        let wait_ms: u64 = if state.is_preview_active() || state.playing || state.exporting { 16u64 } else { 100u64 }
+        // 1. Poll window events (shorter wait while incrementally decoding, animating preview, or exporting).
+        let pending_ring = state.is_preview_active() && ring_has_pending_work(state, cut_rings)
+        let wait_ms: u64 = if pending_ring { 4u64 } else if state.is_preview_active() || state.playing || state.exporting { 16u64 } else { 100u64 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
             sh.poll_inputs_with(wait_ms, mut into, mut scene, mut state, text, draw_studio, update_studio)
         }
         if !open { break }
 
-        // 2. Sync live hover over any Cut Card to drive simultaneous preview.
-        let hov_cut = hovered_cut_index(scene, state)
+        // 2. Sync live hover over any Cut Card using shared layout geometry.
+        let hov_cut = hovered_cut_index_for_width(scene.hovered(), scene.vp().w, state)
         if hov_cut != state.hovered_cut {
             state.hovered_cut = hov_cut
             scene.invalidate()
@@ -571,8 +687,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                     if validate_export_target(state.media.path, dst) is .Err(msg) {
                         state.error_msg = msg
                         scene.invalidate()
-                    } else {
-                        let exp_src = state.media.path.clone()
+                    } else if sess_vec.len_linear() > 0u64 {
                         let exp_dst = dst.clone()
                         let exp_mode = state.mode
                         let fp = state.plan.resolve_fast_copy(state.media.keyframes_ns.view_of())
@@ -582,46 +697,53 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                         let collapsed = if exp_mode is .FastCopy { fp.cuts_collapsed } else { 0u64 }
                         let restored = if exp_mode is .FastCopy { fp.total_restored_ns } else { 0u64 }
                         let bc_ranges = to_bc_ranges(resolved.view_of())
-                        let src_dev = if sess_vec.len_linear() > 0u64 { sess_vec.view_linear()[0].info.src_dev } else { 0u64 }
-                        let src_ino = if sess_vec.len_linear() > 0u64 { sess_vec.view_linear()[0].info.src_ino } else { 0u64 }
-                        let src_b = std.bytes.of_str(exp_src)
+                        let active = sess_vec.view_linear()[0]
+                        let src_dev = active.info.src_dev
+                        let src_ino = active.info.src_ino
                         let dst_b = std.bytes.of_str(exp_dst)
-                        let fast_i: i32 = if exp_mode is .FastCopy { 1i32 } else { 0i32 }
-                        let out_cont = container_for_path(exp_dst)
-                        let job = AvfShim.job_create()
-                        let src_rc = AvfShim.start_export_async(
-                            job,
-                            src_b.view_of(),
-                            src_dev,
-                            src_ino,
-                            dst_b.view_of(),
-                            bc_ranges.view_of(),
-                            fast_i,
-                            out_cont,
-                            state.media.codec,
-                            state.media.audio_sample_rate,
-                            state.media.audio_channels,
-                            1i32,
-                        )
-                        if src_rc != BC_OK {
-                            AvfShim.job_destroy(job)
-                            state.error_msg = "failed to start background export"
+                        let exp_dst_dev: u64 = 0u64
+                        let exp_dst_ino: u64 = 0u64
+                        let st_rc = AvfShim.stat_identity(dst_b.view_of(), mut exp_dst_dev, mut exp_dst_ino)
+                        if st_rc == 1i32 && exp_dst_ino != 0u64 && exp_dst_dev == src_dev && exp_dst_ino == src_ino {
+                            state.error_msg = "refusing to overwrite source media file"
                         } else {
-                            let extra_a: u32 = if state.media.audio_track_count > 1u32 { state.media.audio_track_count - 1u32 } else { 0u32 }
-                            active_job_token = job
-                            pending_meta = .Some(PendingExportMeta {
-                                path: exp_dst.clone(),
-                                mode: exp_mode,
-                                source_bytes: state.media.file_size_bytes,
-                                output_dur_ns: exp_dur,
-                                max_snap_delta_ns: max_snap,
-                                cuts_collapsed: collapsed,
-                                total_restored_ns: restored,
-                                extra_audio_tracks_dropped: extra_a,
-                                hdr_downconverted: exp_mode is .PreciseExport && state.media.is_hdr,
-                            })
-                            state.exporting = true
-                            state.export_permille = 0u32
+                            // Authorize overwrite ONLY for the specific existing inode confirmed in NSSavePanel;
+                            // non-existing destinations always publish via RENAME_EXCL.
+                            let allow_ov = st_rc == 1i32 && exp_dst_ino != 0u64
+                            let bind_dev: u64 = if allow_ov { exp_dst_dev } else { 0u64 }
+                            let bind_ino: u64 = if allow_ov { exp_dst_ino } else { 0u64 }
+                            let out_cont = container_for_path(exp_dst)
+                            let job = AvfShim.job_create()
+                            let src_rc = active.start_export_async(
+                                job,
+                                exp_dst,
+                                bc_ranges.view_of(),
+                                exp_mode is .FastCopy,
+                                out_cont,
+                                allow_ov,
+                                bind_dev,
+                                bind_ino,
+                            )
+                            if src_rc != BC_OK {
+                                AvfShim.job_destroy(job)
+                                state.error_msg = "failed to start background export"
+                            } else {
+                                let extra_a: u32 = if state.media.audio_track_count > 1u32 { state.media.audio_track_count - 1u32 } else { 0u32 }
+                                active_job_token = job
+                                pending_meta = .Some(PendingExportMeta {
+                                    path: exp_dst.clone(),
+                                    mode: exp_mode,
+                                    source_bytes: state.media.file_size_bytes,
+                                    output_dur_ns: exp_dur,
+                                    max_snap_delta_ns: max_snap,
+                                    cuts_collapsed: collapsed,
+                                    total_restored_ns: restored,
+                                    extra_audio_tracks_dropped: extra_a,
+                                    hdr_downconverted: exp_mode is .PreciseExport && state.media.is_hdr,
+                                })
+                                state.exporting = true
+                                state.export_permille = 0u32
+                            }
                         }
                         scene.invalidate()
                     }
@@ -689,17 +811,19 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                 scene.invalidate()
             }
         }
-        if (state.want_decode_page || ring_gen_loaded != state.decode_page_gen) && state.is_preview_active() {
+        if state.want_decode_page || ring_gen_loaded != state.decode_page_gen {
             state.want_decode_page = false
-            if sess_vec.len_linear() > 0u64 {
+            cut_rings = init_empty_cut_rings(visible_cut_count(state))
+            ring_gen_loaded = state.decode_page_gen
+            ring_rr_cursor = 0u64
+        }
+        if state.is_preview_active() && cut_rings.len() > 0u64 {
+            if sess_vec.len_linear() > 0u64 && ring_has_pending_work(state, cut_rings) {
                 let active = sess_vec.view_linear()[0]
-                cut_rings = decode_cut_page_rings(active, state, SPLICE_FRAMES, 256u32, 144u32)
-                ring_gen_loaded = state.decode_page_gen
-                upload_cut_page_frames(mut sh, state, cut_rings)
-                scene.invalidate()
+                let _ = decode_next_ring_frames(active, state, mut cut_rings, mut ring_rr_cursor, 4u64, 256u32, 144u32)
             }
-        } else if state.is_preview_active() && cut_rings.len() > 0u64 {
             upload_cut_page_frames(mut sh, state, cut_rings)
+            scene.invalidate()
         }
 
         let kind = scene.step_host_with(state, mut sh, draw_studio)

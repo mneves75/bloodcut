@@ -53,6 +53,7 @@ pub struct SpliceSample {
     pub in_post_cut: bool
     pub splice_flash: bool
     pub snap_delta_ns: u64
+    pub collapsed_in_fast_copy: bool
     pub frame_idx: u64
     pub cut_start_ns: u64
     pub cut_end_ns: u64
@@ -474,8 +475,8 @@ pub fn splice_preview_sample(
     if cut_idx >= indices.len() {
         return SpliceSample {
             valid: false, source_ns: 0u64, in_post_cut: false, splice_flash: false,
-            snap_delta_ns: 0u64, frame_idx: 0u64, cut_start_ns: 0u64, cut_end_ns: 0u64,
-            segment_idx: 0u64,
+            snap_delta_ns: 0u64, collapsed_in_fast_copy: false, frame_idx: 0u64,
+            cut_start_ns: 0u64, cut_end_ns: 0u64, segment_idx: 0u64,
         }
     }
     let seg_ix = indices[cut_idx]
@@ -485,12 +486,45 @@ pub fn splice_preview_sample(
     let frame_idx = (wrapped_ms * SPLICE_FRAMES) / SPLICE_WINDOW_MS
     let pre_start = std.u64.saturating_sub(seg.start_ns, SPLICE_HALF_NS)
 
-    // Determine effective post-cut resume point for the active export mode.
+    // Determine effective post-cut resume point from resolved ranges for the active export mode.
     let post_resume_req = seg.end_ns
-    let post_resume_eff = if mode is .FastCopy {
-        nearest_keyframe_before(m.keyframes_ns.view_of(), post_resume_req)
-    } else {
-        post_resume_req
+    let post_resume_eff = post_resume_req
+    let collapsed_fast = false
+    if mode is .FastCopy {
+        let fp = p.resolve_fast_copy(m.keyframes_ns.view_of())
+        for r in fp.ranges {
+            if r.start_ns <= seg.start_ns && r.end_ns >= seg.end_ns {
+                collapsed_fast = true
+                break
+            }
+        }
+        if collapsed_fast {
+            let cont_ns = std.num.min<u64>(std.u64.saturating_add(pre_start, wrapped_ms * 1000000u64), dur)
+            let snap_d = std.u64.saturating_sub(post_resume_req, nearest_keyframe_before(m.keyframes_ns.view_of(), post_resume_req))
+            return SpliceSample {
+                valid: true,
+                source_ns: cont_ns,
+                in_post_cut: wrapped_ms >= 500u64,
+                splice_flash: false,
+                snap_delta_ns: snap_d,
+                collapsed_in_fast_copy: true,
+                frame_idx,
+                cut_start_ns: seg.start_ns,
+                cut_end_ns: seg.end_ns,
+                segment_idx: seg_ix,
+            }
+        }
+        let matched = false
+        for r in fp.ranges {
+            if r.req_start_ns >= post_resume_req {
+                post_resume_eff = r.start_ns
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            post_resume_eff = nearest_keyframe_before(m.keyframes_ns.view_of(), post_resume_req)
+        }
     }
     let snap_delta = std.u64.saturating_sub(post_resume_req, post_resume_eff)
 
@@ -509,6 +543,7 @@ pub fn splice_preview_sample(
             in_post_cut: false,
             splice_flash: wrapped_ms >= (500u64 - SPLICE_FLASH_MS / 2u64),
             snap_delta_ns: snap_delta,
+            collapsed_in_fast_copy: false,
             frame_idx,
             cut_start_ns: seg.start_ns,
             cut_end_ns: seg.end_ns,
@@ -523,6 +558,7 @@ pub fn splice_preview_sample(
             in_post_cut: true,
             splice_flash: (wrapped_ms - 500u64) <= SPLICE_FLASH_MS,
             snap_delta_ns: snap_delta,
+            collapsed_in_fast_copy: false,
             frame_idx,
             cut_start_ns: seg.start_ns,
             cut_end_ns: seg.end_ns,

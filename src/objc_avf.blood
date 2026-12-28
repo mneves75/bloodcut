@@ -10,6 +10,7 @@ pub const BC_ERR_CANCELLED: i32 = -6i32
 pub const BC_ERR_SAME_FILE: i32 = -7i32
 pub const BC_ERR_IO: i32 = -8i32
 pub const BC_ERR_EXISTS: i32 = -9i32
+pub const BC_ERR_OVERFLOW: i32 = -10i32
 
 pub const CODEC_UNKNOWN: u32 = 0u32
 pub const CODEC_H264: u32 = 1u32
@@ -103,7 +104,7 @@ pub extern service AvfObjc {
 
     @objc("stringWithUTF8String:") fn nsstring_utf8(cls: objc.ObjcClass, s: std.ffi.CStr) -> Option<objc.Id<objc.AnyObj>>
     @objc("fileURLWithPath:") fn file_url(cls: objc.ObjcClass, path: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
-    @objc("URLAssetWithURL:options:") fn url_asset(cls: objc.ObjcClass, url: objc.Id<objc.AnyObj>, opts: Option<std.ffi.Ptr<u8>>) -> Option<objc.Id<objc.AnyObj>>
+    @objc("URLAssetWithURL:options:") fn url_asset(cls: objc.ObjcClass, url: objc.Id<objc.AnyObj>, opts: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
     @objc("assetImageGeneratorWithAsset:") fn img_gen(cls: objc.ObjcClass, asset: objc.Id<objc.AnyObj>) -> Option<objc.Id<objc.AnyObj>>
     @objc("setAppliesPreferredTrackTransform:") fn set_apply_transform(gen: objc.Id<objc.AnyObj>, yes: bool)
     @objc("isReadable") fn asset_is_readable(asset: objc.Id<objc.AnyObj>) -> bool
@@ -115,6 +116,14 @@ pub extern service AvfObjc {
 }
 
 pub extern service AvfShim {
+    fn preflight_source(
+        path: [u8],
+        mut err_buf: [u8],
+        mut err_len: u64,
+    ) -> i32 = "bc_avf_preflight_source"
+
+    fn forbid_refs_options() -> Option<objc.Retained<objc.AnyObj>> = "bc_avf_forbid_refs_options"
+
     fn probe_asset(
         asset: objc.Id<objc.AnyObj>,
         path: [u8],
@@ -196,6 +205,7 @@ pub extern service AvfShim {
     fn job_progress_permille(token: u64) -> u32 = "bc_avf_job_progress_permille"
     fn start_export_async(
         job_token: u64,
+        asset: objc.Id<objc.AnyObj>,
         src: [u8],
         src_dev: u64,
         src_ino: u64,
@@ -207,6 +217,8 @@ pub extern service AvfShim {
         audio_sample_rate: u32,
         audio_channels: u32,
         allow_overwrite: i32,
+        expected_dst_dev: u64,
+        expected_dst_ino: u64,
     ) -> i32 = "bc_avf_start_export_async"
     fn job_poll(
         token: u64,
@@ -220,6 +232,7 @@ pub extern service AvfShim {
 
     fn create_stage_dir(dst: [u8], mut out_dir: [u8], mut out_len: u64) -> i32 = "bc_avf_create_stage_dir"
     fn cleanup_stage_dir(dir: [u8], file: [u8]) = "bc_avf_cleanup_stage_dir"
+    fn stat_identity(path: [u8], mut out_dev: u64, mut out_ino: u64) -> i32 = "bc_avf_stat_identity"
     fn matches_identity(path: [u8], src_dev: u64, src_ino: u64) -> i32 = "bc_avf_matches_identity"
     fn file_size(path: [u8], mut out_size: u64) -> i32 = "bc_avf_file_size"
     fn publish_file(
@@ -228,6 +241,8 @@ pub extern service AvfShim {
         src_dev: u64,
         src_ino: u64,
         allow_overwrite: i32,
+        expected_dst_dev: u64,
+        expected_dst_ino: u64,
     ) -> i32 = "bc_avf_publish_file"
     fn process_rss_bytes() -> u64 = "bc_avf_process_rss_bytes"
 }
@@ -301,6 +316,23 @@ pub fn MediaSession.open(path: str) -> MediaSession needs {
         fail MediaError { code: BC_ERR_UNSUPPORTED, message: "unsupported container: BloodCut v1 supports MP4, MOV, and M4V only" }
     }
 
+    // Preflight regular file + ISO BMFF ftyp with O_NONBLOCK before touching AVFoundation (avoids FIFO hangs).
+    let pre_err: Vec<u8> = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
+    let pre_len: u64 = 0u64
+    let pre_rc: i32 = {
+        let es = pre_err.slice_mut(0u64, ERR_BUF_BYTES)
+        AvfShim.preflight_source(path_view, mut es, mut pre_len)
+    }
+    if pre_rc != BC_OK {
+        fail MediaError { code: pre_rc, message: err_text(pre_err.view_of(), pre_len) }
+    }
+
+    let ref_opts_opt: Option<objc.Retained<objc.AnyObj>> = AvfShim.forbid_refs_options()
+    let .Some(ref_opts) = ref_opts_opt else {
+        fail MediaError { code: BC_ERR_CORRUPT, message: "failed to construct AVURLAsset reference options" }
+    }
+    defer objc.release(move ref_opts)
+
     let asset_opt: Option<objc.Retained<objc.AnyObj>> = objc.with_autorelease_pool() {
         let ok_str: Option<objc.Retained<objc.AnyObj>> = provide { std.mem.Arena } {
             let cs = std.ffi.CStr.from_str(path) catch { _ => return Option<objc.Retained<objc.AnyObj>>.None }
@@ -330,13 +362,15 @@ pub fn MediaSession.open(path: str) -> MediaSession needs {
         defer objc.release(move ns_url)
 
         let init_a: Option<objc.Retained<objc.AnyObj>> = objc.with_id(ns_url) { u_id =>
-            match AvfObjc.url_asset(AvfObjc.av_url_asset_cls(), u_id, Option<std.ffi.Ptr<u8>>.None) {
-                .Some(a_id) => {
-                    let ret = objc.retain(a_id)
-                    objc.end_autoreleased(move a_id)
-                    .Some(move ret)
+            objc.with_id(ref_opts) { o_id =>
+                match AvfObjc.url_asset(AvfObjc.av_url_asset_cls(), u_id, o_id) {
+                    .Some(a_id) => {
+                        let ret = objc.retain(a_id)
+                        objc.end_autoreleased(move a_id)
+                        .Some(move ret)
+                    }
+                    .None => .None
                 }
-                .None => .None
             }
         }
         move init_a
@@ -412,14 +446,14 @@ pub fn MediaSession.close(move s: MediaSession) needs { objc.ObjcArc } {
     objc.release(move asset)
 }
 
-pub fn MediaSession.scan_keyframes(s: MediaSession) -> Vec<u64> needs { AvfShim } fails { MediaError } {
-    let cap: u64 = 4096u64
-    let buf: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+pub fn MediaSession.scan_keyframes_with_cap(s: MediaSession, cap: u64) -> Vec<u64> needs { AvfShim } fails { MediaError } {
+    let bounded_cap = std.num.min<u64>(std.num.max<u64>(cap, 1u64), MAX_KEYFRAMES)
+    let buf: Vec<u64> = Vec.filled<u64>(bounded_cap, 0u64)
     let count: u64 = 0u64
     let err_buf: Vec<u8> = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
     let err_len: u64 = 0u64
     let rc: i32 = objc.with_id(s.asset) { a_id =>
-        let bs = buf.slice_mut(0u64, cap)
+        let bs = buf.slice_mut(0u64, bounded_cap)
         let es = err_buf.slice_mut(0u64, ERR_BUF_BYTES)
         AvfShim.scan_keyframes(a_id, s.info.duration_ns, mut bs, mut count, mut es, mut err_len)
     }
@@ -428,6 +462,46 @@ pub fn MediaSession.scan_keyframes(s: MediaSession) -> Vec<u64> needs { AvfShim 
     }
     buf.truncate(count)
     buf
+}
+
+pub fn MediaSession.scan_keyframes(s: MediaSession) -> Vec<u64> needs { AvfShim } fails { MediaError } {
+    s.scan_keyframes_with_cap(MAX_KEYFRAMES)?
+}
+
+pub fn MediaSession.start_export_async(
+    s: MediaSession,
+    job_token: u64,
+    dst_path: str,
+    ranges: [BcRangeNs],
+    fast_copy: bool,
+    container: u32,
+    allow_overwrite: bool,
+    expected_dst_dev: u64,
+    expected_dst_ino: u64,
+) -> i32 needs { AvfShim } {
+    let src_b = std.bytes.of_str(s.info.path)
+    let dst_b = std.bytes.of_str(dst_path)
+    let fast_i: i32 = if fast_copy { 1i32 } else { 0i32 }
+    let ov_i: i32 = if allow_overwrite { 1i32 } else { 0i32 }
+    objc.with_id(s.asset) { a_id =>
+        AvfShim.start_export_async(
+            job_token,
+            a_id,
+            src_b.view_of(),
+            s.info.src_dev,
+            s.info.src_ino,
+            dst_b.view_of(),
+            ranges,
+            fast_i,
+            container,
+            s.info.codec,
+            s.info.audio_sample_rate,
+            s.info.audio_channels,
+            ov_i,
+            expected_dst_dev,
+            expected_dst_ino,
+        )
+    }
 }
 
 pub fn MediaSession.detect_silences(s: MediaSession, threshold_db: f32, min_dur_ns: u64) -> Vec<BcRangeNs> needs { AvfShim } fails { MediaError } {
@@ -513,7 +587,7 @@ priv fn publish_checked(
         fail MediaError { code: BC_ERR_EXPORT, message: "exported output file is empty" }
     }
     let ov_i: i32 = if allow_overwrite { 1i32 } else { 0i32 }
-    let prc = AvfShim.publish_file(tmp_b.view_of(), dst_b.view_of(), s.info.src_dev, s.info.src_ino, ov_i)
+    let prc = AvfShim.publish_file(tmp_b.view_of(), dst_b.view_of(), s.info.src_dev, s.info.src_ino, ov_i, 0u64, 0u64)
     if prc != BC_OK {
         AvfShim.cleanup_stage_dir(sd_b.view_of(), tmp_b.view_of())
         if prc == BC_ERR_EXISTS {
@@ -539,6 +613,10 @@ pub fn MediaSession.export_fast_copy(
 ) -> ExportStats needs { AvfObjc, AvfShim, objc.ObjcArc, objc.BlockRuntime } fails { MediaError } {
     if ranges.len() == 0u64 {
         fail MediaError { code: BC_ERR_ARG, message: "no kept segments to export" }
+    }
+    let src_b = std.bytes.of_str(s.info.path)
+    if AvfShim.matches_identity(src_b.view_of(), s.info.src_dev, s.info.src_ino) == 0i32 {
+        fail MediaError { code: BC_ERR_IO, message: "source media changed on disk since open — reopen the file" }
     }
     let dst_b = std.bytes.of_str(dst_path)
     if AvfShim.matches_identity(dst_b.view_of(), s.info.src_dev, s.info.src_ino) != 0i32 {
@@ -603,6 +681,10 @@ pub fn MediaSession.export_fast_copy(
         AvfShim.cleanup_stage_dir(sd_b.view_of(), tmp_b.view_of())
         fail MediaError { code: src_rc, message: err_text(err_buf.view_of(), err_len) }
     }
+    if cancel_token != 0u64 && AvfShim.job_is_cancelled(cancel_token) != 0i32 {
+        AvfShim.cleanup_stage_dir(sd_b.view_of(), tmp_b.view_of())
+        fail MediaError { code: BC_ERR_CANCELLED, message: "export cancelled" }
+    }
 
     let out_bytes = publish_checked(s, stage_dir, tmp_file, dst_path, allow_overwrite)?
     let elapsed_ms = (std.perf.now_ns() - t0) / 1000000u64
@@ -626,6 +708,10 @@ pub fn MediaSession.export_precise(
 ) -> ExportStats needs { AvfShim } fails { MediaError } {
     if ranges.len() == 0u64 {
         fail MediaError { code: BC_ERR_ARG, message: "no kept segments to export" }
+    }
+    let src_b = std.bytes.of_str(s.info.path)
+    if AvfShim.matches_identity(src_b.view_of(), s.info.src_dev, s.info.src_ino) == 0i32 {
+        fail MediaError { code: BC_ERR_IO, message: "source media changed on disk since open — reopen the file" }
     }
     let dst_b = std.bytes.of_str(dst_path)
     if AvfShim.matches_identity(dst_b.view_of(), s.info.src_dev, s.info.src_ino) != 0i32 {
@@ -654,6 +740,10 @@ pub fn MediaSession.export_precise(
     if rc != BC_OK {
         AvfShim.cleanup_stage_dir(sd_b.view_of(), tmp_b.view_of())
         fail MediaError { code: rc, message: err_text(err_buf.view_of(), err_len) }
+    }
+    if cancel_token != 0u64 && AvfShim.job_is_cancelled(cancel_token) != 0i32 {
+        AvfShim.cleanup_stage_dir(sd_b.view_of(), tmp_b.view_of())
+        fail MediaError { code: BC_ERR_CANCELLED, message: "export cancelled" }
     }
 
     let out_bytes = publish_checked(s, stage_dir, tmp_file, dst_path, allow_overwrite)?

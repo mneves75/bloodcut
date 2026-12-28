@@ -138,8 +138,31 @@ test "24fps splice preview maps 1s jump window and reflects active export mode" 
     let s_fast = bloodcut.splice_preview_sample(p, 0u64, 510u64, .FastCopy, m)
     assert s_fast.valid
     assert s_fast.in_post_cut
+    assert !s_fast.collapsed_in_fast_copy
     assert s_fast.source_ns == 4010000000u64
     assert s_fast.snap_delta_ns == 500000000u64
+}
+
+test "fast copy preview plays continuously without backward jump on collapsed cut" {
+    let m = sample_meta()
+    let p = bloodcut.CutPlan.new(m.duration_ns)
+    assert p.split_at(2500000000u64, m)
+    assert p.split_at(3500000000u64, m)
+    assert p.toggle_segment(1u64)
+
+    let s_pre = bloodcut.splice_preview_sample(p, 0u64, 200u64, .FastCopy, m)
+    let s_mid = bloodcut.splice_preview_sample(p, 0u64, 490u64, .FastCopy, m)
+    let s_post = bloodcut.splice_preview_sample(p, 0u64, 510u64, .FastCopy, m)
+    assert s_pre.valid && s_mid.valid && s_post.valid
+    assert s_pre.collapsed_in_fast_copy && s_mid.collapsed_in_fast_copy && s_post.collapsed_in_fast_copy
+    assert !s_mid.splice_flash && !s_post.splice_flash
+    assert s_pre.source_ns < s_mid.source_ns
+    assert s_mid.source_ns < s_post.source_ns
+    assert s_post.source_ns == 2510000000u64
+
+    let s_prec = bloodcut.splice_preview_sample(p, 0u64, 510u64, .PreciseExport, m)
+    assert !s_prec.collapsed_in_fast_copy
+    assert s_prec.source_ns == 3510000000u64
 }
 
 test "export target validation refuses empty, bad ext, and same source path" {
