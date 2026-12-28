@@ -340,7 +340,7 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                     let sample = splice_preview_sample(s.plan, global_ix, s.splice_phase_ms, s.mode, s.media)
                     let card_id = v.scope_id().child("cut_${local_ix}")
                     let hot = v.hover_within(card_id)
-                    let flash = preview_active && sample.splice_flash
+                    let flash = preview_active && s.preview_ready && sample.splice_flash
                     let card_border = if flash { c_crimson() } else if hot { c_text() } else { c_border() }
                     let card_st = v.style(ui.Style {
                         bg: .Some(c_bar()),
@@ -367,7 +367,11 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
 
                     v.col("cut_${local_ix}", ui.Box { w: .Fixed(tile_w + 10.0), gap: 3.0, style: card_st }) { mut v =>
                         v.on_click(.SelectCut { cut_idx: global_ix })
-                        v.image("tile_${local_ix}", ui.Size { w: tile_w, h: tile_h }, ui.ImageId.external(s.cut_slots[local_ix]))
+                        if s.preview_ready {
+                            v.image("tile_${local_ix}", ui.Size { w: tile_w, h: tile_h }, ui.ImageId.external(s.cut_slots[local_ix]))
+                        } else {
+                            v.spacer("tile_${local_ix}", .Fixed(tile_w), .Fixed(tile_h))
+                        }
                         v.row("cmeta_${local_ix}", ui.Box { gap: 4.0, align: .Center }) { mut v =>
                             v.text("cr_${local_ix}", "${format_timecode_ns(seg.start_ns)}", meta_st)
                             v.spacer("csp_${local_ix}", .Fill, .Fixed(1.0))

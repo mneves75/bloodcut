@@ -12,10 +12,6 @@ priv struct PendingExportMeta {
     pub hdr_downconverted: bool
 }
 
-priv struct CutRing {
-    pub frames: Vec<DecodedFrame>
-}
-
 priv fn write_line(s: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
@@ -87,44 +83,44 @@ priv fn decode_main_frame(sess: MediaSession, mut sh: ui.Window, s: StudioState)
     let _ = sh.upload_external(s.main_slot, f.pixels.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
 }
 
-priv fn decode_cut_page_rings(sess: MediaSession, s: StudioState, frame_count_per_cut: u64, tile_w: u32, tile_h: u32) -> Vec<CutRing> needs { AvfShim } {
-    let rings: Vec<CutRing> = []
-    let total = s.plan.proposed_cut_count()
-    let start_ix = s.cut_page * MAX_PREVIEW_TILES
-    if total <= start_ix { return rings }
-    let shown = std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
-    let n_fr = std.num.max<u64>(frame_count_per_cut, 1u64)
-
-    for local_ix in 0..shown {
-        let global_ix = start_ix + local_ix
-        let frames: Vec<DecodedFrame> = []
-        for k in 0..n_fr {
-            let phase_ms = (k * SPLICE_WINDOW_MS) / n_fr
-            let sp = splice_preview_sample(s.plan, global_ix, phase_ms, s.mode, s.media)
-            if sp.valid {
-                let f = sess.decode_frame(sp.source_ns, false, tile_w, tile_h, PIXEL_BGRA8) catch { _ => continue }
-                frames.push(move f)
-            }
-        }
-        rings.push(CutRing { frames: move frames })
+priv fn release_page(mut pages: Vec<objc.Retained<objc.AnyObj>>) needs { objc.ObjcArc } {
+    if pages.len_linear() > 0u64 {
+        let page = pages.pop_linear() catch { _ => return }
+        objc.release(move page)
     }
-    rings
 }
 
-priv fn upload_cut_page_frames(mut sh: ui.Window, s: StudioState, rings: Vec<CutRing>) needs { ui.WindowHost } {
-    let n = std.num.min<u64>(rings.len(), MAX_PREVIEW_TILES)
-    for local_ix in 0..n {
-        let ring_v = rings.get_view(local_ix)
-        if ring_v is .Some(ring) {
-            let fcount = ring.frames.len()
-            if fcount == 0u64 { continue }
-            let f_ix = ((s.splice_phase_ms * fcount) / SPLICE_WINDOW_MS) % fcount
-            let fv = ring.frames.get_view(f_ix)
-            if fv is .Some(df) {
-                let _ = sh.upload_external(s.cut_slots[local_ix], df.pixels.view_of(), df.width.to_u64(), df.height.to_u64(), ui.PixelOrder.Bgra8)
-            }
+priv fn start_previews(sess: MediaSession, s: StudioState) -> Option<objc.Retained<objc.AnyObj>> needs { AvfShim } {
+    let times: Vec<u64> = []
+    let start_ix = s.cut_page * MAX_PREVIEW_TILES
+    for i in 0..visible_cut_count(s) {
+        for k in 0..SPLICE_FRAMES {
+            let ms = (k * SPLICE_WINDOW_MS + SPLICE_FRAMES - 1u64) / SPLICE_FRAMES
+            let sp = splice_preview_sample(s.plan, start_ix + i, ms, s.mode, s.media)
+            if !sp.valid { return .None }
+            times.push(std.num.min<u64>(sp.source_ns, std.u64.saturating_sub(s.media.duration_ns, 1000000u64)))
         }
     }
+    sess.preview_page(times.view_of())
+}
+
+priv fn upload_previews(mut sh: ui.Window, s: StudioState, page: objc.Retained<objc.AnyObj>, mut pixels: Vec<u8>) -> u64 needs { AvfShim, ui.WindowHost } {
+    let frame = s.splice_phase_ms * SPLICE_FRAMES / SPLICE_WINDOW_MS
+    let uploaded = 0u64
+    for i in 0..visible_cut_count(s) {
+        let width = 0u32
+        let height = 0u32
+        let rc = objc.with_id(page) { id =>
+            let buf_px = pixels.slice_mut(0u64, 256u64 * 144u64 * 4u64)
+            AvfShim.preview_frame(id, i * SPLICE_FRAMES + frame, mut buf_px, mut width, mut height)
+        }
+        if rc == 1i32 {
+            let size = width.to_u64() * height.to_u64() * 4u64
+            let _ = sh.upload_external(s.cut_slots[i], pixels.view_of()[0..size], width.to_u64(), height.to_u64(), ui.PixelOrder.Bgra8)
+            uploaded += 1u64
+        }
+    }
+    uploaded
 }
 
 priv fn visible_cut_count(s: StudioState) -> u64 {
@@ -134,100 +130,11 @@ priv fn visible_cut_count(s: StudioState) -> u64 {
     std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
 }
 
-priv fn init_empty_cut_rings(shown: u64) -> Vec<CutRing> {
-    let rings: Vec<CutRing> = []
-    for _ in 0..shown {
-        rings.push(CutRing { frames: [] })
-    }
-    rings
-}
-
-priv fn ring_has_pending_work(s: StudioState, rings: Vec<CutRing>) -> bool {
-    let n = rings.len()
-    if n == 0u64 { return false }
-    if !s.preview_all {
-        if s.hovered_cut is .Some(g) {
-            let start_ix = s.cut_page * MAX_PREVIEW_TILES
-            if g >= start_ix && g - start_ix < n {
-                let lv = rings.get_view(g - start_ix)
-                if lv is .Some(ring) {
-                    return ring.frames.len() < SPLICE_FRAMES
-                }
-            }
-        }
-        return false
-    }
-    for i in 0..n {
-        let lv = rings.get_view(i)
-        if lv is .Some(ring) {
-            if ring.frames.len() < SPLICE_FRAMES { return true }
-        }
-    }
-    false
-}
-
-priv fn decode_next_ring_frames(
-    sess: MediaSession,
-    s: StudioState,
-    mut rings: Vec<CutRing>,
-    mut rr_cursor: u64,
-    budget: u64,
-    tile_w: u32,
-    tile_h: u32,
-) -> bool needs { AvfShim } {
-    let n = rings.len()
-    if n == 0u64 { return false }
-    let start_ix = s.cut_page * MAX_PREVIEW_TILES
-    let decoded_any = false
-    if !s.preview_all {
-        let .Some(g) = s.hovered_cut else { return false }
-        if g < start_ix || g - start_ix >= n { return false }
-        let local_ix = g - start_ix
-        for _ in 0..budget {
-            let k = {
-                let lv = rings.get_view(local_ix)
-                if lv is .Some(ring) { ring.frames.len() } else { SPLICE_FRAMES }
-            }
-            if k >= SPLICE_FRAMES { break }
-            let phase_ms = (k * SPLICE_WINDOW_MS) / SPLICE_FRAMES
-            let sp = splice_preview_sample(s.plan, g, phase_ms, s.mode, s.media)
-            if !sp.valid { break }
-            let f = sess.decode_frame(sp.source_ns, false, tile_w, tile_h, PIXEL_BGRA8) catch { _ => break }
-            rings[local_ix].frames.push(move f)
-            decoded_any = true
-        }
-        return decoded_any
-    }
-    let done: u64 = 0u64
-    let checked: u64 = 0u64
-    while done < budget && checked < n * budget {
-        let local_ix = rr_cursor % n
-        rr_cursor = (local_ix + 1u64) % n
-        checked += 1u64
-        let k = {
-            let lv = rings.get_view(local_ix)
-            if lv is .Some(ring) { ring.frames.len() } else { SPLICE_FRAMES }
-        }
-        if k >= SPLICE_FRAMES { continue }
-        let global_ix = start_ix + local_ix
-        let phase_ms = (k * SPLICE_WINDOW_MS) / SPLICE_FRAMES
-        let sp = splice_preview_sample(s.plan, global_ix, phase_ms, s.mode, s.media)
-        if !sp.valid { continue }
-        let f = sess.decode_frame(sp.source_ns, false, tile_w, tile_h, PIXEL_BGRA8) catch { _ => continue }
-        rings[local_ix].frames.push(move f)
-        decoded_any = true
-        done += 1u64
-    }
-    decoded_any
-}
-
 priv fn try_load_media(
     path: str,
     mut sess_vec: Vec<MediaSession>,
     mut sh: ui.Window,
     mut state: StudioState,
-    mut cut_rings: Vec<CutRing>,
-    mut ring_gen_loaded: u64,
     mut scene: ui.Scene<AppMsg>,
 ) needs { AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc, ui.WindowHost } {
     if path.is_empty() { return }
@@ -246,8 +153,6 @@ priv fn try_load_media(
             decode_main_frame(active, mut sh, state)
             state.want_decode_main = false
         }
-        cut_rings.clear()
-        ring_gen_loaded = 0u64
         scene.invalidate()
     } catch {
         MediaError { code: _, message } => {
@@ -455,6 +360,7 @@ priv fn run_bench(
     }
     let applied = state.plan.apply_silence_proposals(proposals.view_of(), state.media)
     state.preview_all = true
+    state.preview_ready = true
     state.playhead_ns = dur / 3u64
 
     let thumb_ms = decode_thumbs(sess, mut sh, mut state)
@@ -484,7 +390,15 @@ priv fn run_bench(
 
     // Pre-decode 24 fps splice-jump rings (24 frames @ 256x144 BGRA8) for all visible proposed cuts.
     let t_ring0 = std.perf.now_ns()
-    let rings = decode_cut_page_rings(sess, state, SPLICE_FRAMES, 256u32, 144u32)
+    let .Some(page) = start_previews(sess, state) else { return 5u8 }
+    defer objc.release(move page)
+    let ready = objc.with_id(page) { id => AvfShim.preview_status(id, 1i32) }
+    if ready != 1i32 {
+        std.sys.Stdio.eprintln("ERROR: preview decode failed or timed out")
+        return 5u8
+    }
+    let pixels = Vec.filled<u8>(256u64 * 144u64 * 4u64, 0u8)
+    let shown = visible_cut_count(state)
     let ring_decode_ms = (std.perf.now_ns() - t_ring0) / 1000000u64
 
     // Drive simultaneous hover-to-preview upload+present loop.
@@ -492,7 +406,7 @@ priv fn run_bench(
     let pframes = std.num.max<u64>(preview_frames, 1u64)
     for fr in 0..pframes {
         state.splice_phase_ms = ((fr % SPLICE_FRAMES) * SPLICE_WINDOW_MS + SPLICE_FRAMES - 1u64) / SPLICE_FRAMES
-        upload_cut_page_frames(mut sh, state, rings)
+        if upload_previews(mut sh, state, page, mut pixels) != shown { return 5u8 }
         scene.invalidate()
         let kind = scene.step_host_with(state, mut sh, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -505,7 +419,7 @@ priv fn run_bench(
 
     if !shot_path.is_empty() {
         state.splice_phase_ms = 510u64
-        upload_cut_page_frames(mut sh, state, rings)
+        if upload_previews(mut sh, state, page, mut pixels) != shown { return 5u8 }
         scene.invalidate()
         let kind = scene.step_host_with(state, mut sh, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -515,7 +429,7 @@ priv fn run_bench(
     }
 
     release_old_thumbs(mut sh, mut state)
-    write_line("BENCH win=${win_w.to_u64()}x${win_h.to_u64()} pixel=${px.w}x${px.h} open_ms=${open_ms} rss_mb=${rss_mb} thumb12_ms=${thumb_ms} cuts=${applied} rings_loaded=${rings.len()} ring24_decode_ms=${ring_decode_ms} scrub_p50_ms=${p50_ms} scrub_p95_ms=${p95_ms} scrub_mean_ms=${mean_ms} scrub_max_ms=${max_ms} preview_frames=${pframes} preview_ms=${prev_ms}\n")
+    write_line("BENCH win=${win_w.to_u64()}x${win_h.to_u64()} pixel=${px.w}x${px.h} open_ms=${open_ms} rss_mb=${rss_mb} thumb12_ms=${thumb_ms} cuts=${applied} rings_loaded=${shown} decoded_slots=${shown * SPLICE_FRAMES} ring24_decode_ms=${ring_decode_ms} scrub_p50_ms=${p50_ms} scrub_p95_ms=${p95_ms} scrub_mean_ms=${mean_ms} scrub_max_ms=${max_ms} preview_frames=${pframes} preview_ms=${prev_ms}\n")
     0u8
 }
 
@@ -544,23 +458,21 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
     let scene = ui.Scene.open<AppMsg>(128, win_w, win_h)
     let text = ui.OutlineText { advance: 7.5 }
     let sess_vec: Vec<MediaSession> = Vec.new_linear<MediaSession>()
-    let cut_rings: Vec<CutRing> = []
-    let ring_gen_loaded: u64 = 0u64
-    let ring_rr_cursor: u64 = 0u64
+    let pages = Vec.new_linear<objc.Retained<objc.AnyObj>>()
+    let pixels = Vec.filled<u8>(256u64 * 144u64 * 4u64, 0u8)
+    let last_frame = SPLICE_FRAMES
     let active_job_token: u64 = 0u64
     let pending_meta: Option<PendingExportMeta> = .None
 
     if !initial_file.is_empty() {
-        try_load_media(initial_file, mut sess_vec, mut sh, mut state, mut cut_rings, mut ring_gen_loaded, mut scene)
+        try_load_media(initial_file, mut sess_vec, mut sh, mut state, mut scene)
     }
 
     let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let open = true
 
     while open {
-        // 1. Poll window events (shorter wait while incrementally decoding, animating preview, or exporting).
-        let pending_ring = state.is_preview_active() && ring_has_pending_work(state, cut_rings)
-        let wait_ms: u64 = if pending_ring { 4u64 } else if state.is_preview_active() || state.playing || state.exporting() { 16u64 } else { 100u64 }
+        let wait_ms = if state.is_preview_active() || state.playing || state.exporting() { 16u64 } else { 100u64 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
             sh.poll_inputs_with(wait_ms, mut into, mut scene, mut state, text, draw_studio, update_studio)
@@ -591,14 +503,14 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
             }
             let picked = ui.desktop.open_files(opts) catch { _ => .None }
             if picked is .Some(paths) && paths.len() > 0u64 {
-                try_load_media(paths[0], mut sess_vec, mut sh, mut state, mut cut_rings, mut ring_gen_loaded, mut scene)
+                try_load_media(paths[0], mut sess_vec, mut sh, mut state, mut scene)
             }
         }
         if state.want_paste_path {
             state.want_paste_path = false
             let pasted = ui.desktop.clipboard_read_files() catch { _ => [] }
             if pasted.len() > 0u64 {
-                try_load_media(pasted[0], mut sess_vec, mut sh, mut state, mut cut_rings, mut ring_gen_loaded, mut scene)
+                try_load_media(pasted[0], mut sess_vec, mut sh, mut state, mut scene)
             }
         }
         if state.want_auto_pauses {
@@ -610,7 +522,6 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                     let added = state.plan.apply_silence_proposals(sils.view_of(), state.media)
                     state.status_msg = "Proposed ${added} silent pause cut(s)"
                     state.want_decode_page = true
-                    state.decode_page_gen += 1u64
                     scene.invalidate()
                 } catch {
                     MediaError { code: _, message } => {
@@ -776,19 +687,39 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                 scene.invalidate()
             }
         }
-        if state.want_decode_page || ring_gen_loaded != state.decode_page_gen {
+        if state.want_decode_page {
             state.want_decode_page = false
-            cut_rings = init_empty_cut_rings(visible_cut_count(state))
-            ring_gen_loaded = state.decode_page_gen
-            ring_rr_cursor = 0u64
+            release_page(mut pages)
+            state.preview_failed = false
+            state.preview_ready = false
+            last_frame = SPLICE_FRAMES
         }
-        if state.is_preview_active() && cut_rings.len() > 0u64 {
-            if sess_vec.len_linear() > 0u64 && ring_has_pending_work(state, cut_rings) {
+        if state.is_preview_active() && !state.preview_failed && sess_vec.len_linear() > 0u64 {
+            if pages.len_linear() == 0u64 {
                 let active = sess_vec.view_linear()[0]
-                let _ = decode_next_ring_frames(active, state, mut cut_rings, mut ring_rr_cursor, 4u64, 256u32, 144u32)
+                match start_previews(active, state) {
+                    .Some(page) => pages.push_linear(move page)
+                    .None => { state.preview_failed = true }
+                }
             }
-            upload_cut_page_frames(mut sh, state, cut_rings)
-            scene.invalidate()
+            if pages.len_linear() > 0u64 {
+                let page = pages.view_linear()[0]
+                let status = objc.with_id(page) { id => AvfShim.preview_status(id, 0i32) }
+                state.preview_failed = status < 0i32
+                let frame = state.splice_phase_ms * SPLICE_FRAMES / SPLICE_WINDOW_MS
+                if !state.preview_failed && frame != last_frame {
+                    let count = upload_previews(mut sh, state, page, mut pixels)
+                    state.preview_ready = count == visible_cut_count(state)
+                    if state.preview_ready { last_frame = frame }
+                    else if status == 1i32 { state.preview_failed = true }
+                    scene.invalidate()
+                }
+            }
+            if state.preview_failed {
+                state.error_msg = "Could not decode cut previews."
+                release_page(mut pages)
+                scene.invalidate()
+            }
         }
 
         let kind = scene.step_host_with(state, mut sh, draw_studio)
@@ -803,6 +734,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         AvfShim.job_destroy(active_job_token)
     }
     release_old_thumbs(mut sh, mut state)
+    pages.drain_with() { move page => objc.release(move page) }
     sess_vec.drain_with() { move active => active.close() }
     0u8
 }

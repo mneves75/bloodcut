@@ -978,6 +978,135 @@ int32_t bc_avf_detect_silences(
 
 // ---------- BGRA8 / RGBA8 Frame Decoder ----------
 
+static BOOL bc_draw_frame(CGImageRef image, int32_t order, uint8_t *pixels, size_t w, size_t h) {
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NO;
+    CGBitmapInfo format = order == BC_PIXEL_RGBA8
+        ? (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
+        : (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, cs, format);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NO;
+    CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), image);
+    CGContextRelease(ctx);
+    for (size_t i = 3; i < w * h * 4; i += 4) pixels[i] = 255;
+    return YES;
+}
+
+// One page owns one generator. Callbacks never borrow Blood memory or touch a window.
+@interface BCPreviewPage : NSObject
+@property(nonatomic, strong) AVAssetImageGenerator *generator;
+@property(nonatomic, strong) AVAssetImageGenerator *retry;
+@property(nonatomic, strong) NSArray<NSNumber *> *ticks;
+@property(nonatomic, strong) NSMutableDictionary<NSNumber *, NSData *> *frames;
+@property(nonatomic, strong) dispatch_group_t pending;
+@property(nonatomic) size_t width, height;
+@property(nonatomic) BOOL failed;
+@end
+
+@implementation BCPreviewPage
+- (void)dealloc {
+    [_generator cancelAllCGImageGeneration];
+}
+@end
+
+void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t count) {
+    @autoreleasepool {
+        if (!asset || !times || !count || count > 12 * 24) return NULL;
+        BCPreviewPage *page = [BCPreviewPage new];
+        page.generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:(__bridge AVAsset *)asset];
+        page.generator.appliesPreferredTrackTransform = YES;
+        page.generator.maximumSize = CGSizeMake(256, 144);
+        page.generator.requestedTimeToleranceBefore = CMTimeMake(1, 48);
+        page.generator.requestedTimeToleranceAfter = CMTimeMake(1, 48);
+        page.frames = [NSMutableDictionary dictionary];
+        page.pending = dispatch_group_create();
+
+        // Duplicate times (overlapping cuts and clamped ends) share their pixel storage.
+        NSMutableArray *ticks = [NSMutableArray arrayWithCapacity:count];
+        for (size_t i = 0; i < count; ++i) [ticks addObject:@(bc_ns_to_cmtime(times[i], 60000).value)];
+        page.ticks = ticks;
+        NSArray *unique = [[[NSSet setWithArray:ticks] allObjects] sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray *requests = [NSMutableArray arrayWithCapacity:unique.count];
+        dispatch_group_t pending = page.pending;
+        for (NSNumber *tick in unique) {
+            [requests addObject:[NSValue valueWithCMTime:CMTimeMake(tick.longLongValue, 60000)]];
+            dispatch_group_enter(pending);
+        }
+
+        __weak BCPreviewPage *weakPage = page;
+        [page.generator generateCGImagesAsynchronouslyForTimes:requests completionHandler:
+            ^(CMTime requested, CGImageRef image, CMTime actual, AVAssetImageGeneratorResult result, NSError *error) {
+                (void)actual; (void)error;
+                @autoreleasepool {
+                    BCPreviewPage *target = weakPage;
+                    if (target) {
+                        // Some HEVC edit lists fail individual batched seeks (-11821).
+                        // Retry only those requests, on this callback queue, with the original preview tolerance.
+                        CGImageRef retryImage = NULL;
+                        if (result == AVAssetImageGeneratorFailed && error.code == AVErrorDecodeFailed) {
+                            @synchronized (target.generator) {
+                                if (!target.retry) {
+                                    target.retry = [AVAssetImageGenerator assetImageGeneratorWithAsset:target.generator.asset];
+                                    target.retry.appliesPreferredTrackTransform = YES;
+                                    target.retry.maximumSize = target.generator.maximumSize;
+                                    target.retry.requestedTimeToleranceBefore = CMTimeMake(150, 1000);
+                                    target.retry.requestedTimeToleranceAfter = CMTimeMake(150, 1000);
+                                }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                                retryImage = [target.retry copyCGImageAtTime:requested actualTime:NULL error:NULL];
+#pragma clang diagnostic pop
+                            }
+                            image = retryImage;
+                        }
+                        size_t w = image ? CGImageGetWidth(image) : 0;
+                        size_t h = image ? CGImageGetHeight(image) : 0;
+                        NSMutableData *data = nil;
+                        if ((result == AVAssetImageGeneratorSucceeded || retryImage) && w && h && w <= 256 && h <= 144) {
+                            data = [NSMutableData dataWithLength:w * h * 4];
+                            if (!bc_draw_frame(image, BC_PIXEL_BGRA8, data.mutableBytes, w, h)) data = nil;
+                        }
+                        if (retryImage) CGImageRelease(retryImage);
+                        @synchronized (target) {
+                            if (!data || (target.width && (w != target.width || h != target.height))) {
+                                if (!target.failed) fprintf(stderr, "preview failed: time %.6f result %ld image %zux%zu last %zux%zu error %ld\n", CMTimeGetSeconds(requested), (long)result, w, h, target.width, target.height, (long)error.code);
+                                target.failed = YES;
+                            } else {
+                                target.width = w;
+                                target.height = h;
+                                target.frames[@(CMTimeConvertScale(requested, 60000, kCMTimeRoundingMethod_Default).value)] = data;
+                            }
+                        }
+                    }
+                    dispatch_group_leave(pending);
+                }
+            }];
+        return (__bridge_retained void *)page;
+    }
+}
+
+int32_t bc_avf_preview_status(const void *ptr, int32_t wait) {
+    BCPreviewPage *page = (__bridge BCPreviewPage *)ptr;
+    dispatch_time_t timeout = wait ? dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC) : DISPATCH_TIME_NOW;
+    if (dispatch_group_wait(page.pending, timeout)) return wait ? -1 : 0;
+    return page.failed || !page.frames.count ? -1 : 1;
+}
+
+int32_t bc_avf_preview_frame(const void *ptr, size_t index, uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h) {
+    BCPreviewPage *page = (__bridge BCPreviewPage *)ptr;
+    if (index >= page.ticks.count || !dst || !w || !h) return -1;
+    @synchronized (page) {
+        NSData *frame = page.frames[page.ticks[index]];
+        if (!frame) return 0;
+        if (frame.length > cap) return -1;
+        memcpy(dst, frame.bytes, frame.length);
+        *w = (uint32_t)page.width;
+        *h = (uint32_t)page.height;
+        return 1;
+    }
+}
+
 int32_t bc_avf_decode_frame(
     const void *av_img_gen,
     uint64_t time_ns,
@@ -1050,31 +1179,12 @@ int32_t bc_avf_decode_frame(
                 return BC_ERR_ARG;
             }
 
-            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-            if (!cs) {
-                CGImageRelease(cg);
-                bc_set_err(err_buf, err_cap, err_len, "failed to create RGB color space");
-                return BC_ERR_CORRUPT;
-            }
-            // BGRA8 for upload_external(PixelOrder.Bgra8); RGBA8 for upload_image().
-            CGBitmapInfo bi = (pixel_order == BC_PIXEL_RGBA8)
-                ? (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
-                : (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-            CGContextRef ctx = CGBitmapContextCreate(out_px, cw, ch, 8, row_bytes, cs, bi);
-            CGColorSpaceRelease(cs);
-            if (!ctx) {
-                CGImageRelease(cg);
+            BOOL drawn = bc_draw_frame(cg, pixel_order, out_px, cw, ch);
+            CGImageRelease(cg);
+            if (!drawn) {
                 bc_set_err(err_buf, err_cap, err_len, "failed to create bitmap context");
                 return BC_ERR_CORRUPT;
             }
-            CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)cw, (CGFloat)ch), cg);
-            CGContextRelease(ctx);
-            CGImageRelease(cg);
-
-            for (size_t i = 3; i < need; i += 4) {
-                out_px[i] = 255u;
-            }
-
             *out_w = (uint32_t)cw;
             *out_h = (uint32_t)ch;
             if (out_actual_ns) *out_actual_ns = bc_cmtime_to_ns(actual);
