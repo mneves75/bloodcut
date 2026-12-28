@@ -173,6 +173,11 @@ typedef struct BcJobSlot {
     int used;
     _Atomic int32_t cancelled;
     _Atomic uint32_t progress_permille;
+    _Atomic int32_t state; // 0 = running, 1 = ok, -1 = err
+    uint64_t out_bytes;
+    uint64_t elapsed_ms;
+    char err_msg[512];
+    dispatch_semaphore_t done_sem;
 } BcJobSlot;
 
 static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -258,6 +263,11 @@ uint64_t bc_avf_job_create(void) {
             g_jobs[i].gen = gen;
             atomic_store(&g_jobs[i].cancelled, 0);
             atomic_store(&g_jobs[i].progress_permille, 0u);
+            atomic_store(&g_jobs[i].state, 0);
+            g_jobs[i].out_bytes = 0;
+            g_jobs[i].elapsed_ms = 0;
+            g_jobs[i].err_msg[0] = '\0';
+            g_jobs[i].done_sem = nil;
             pthread_mutex_unlock(&g_reg_mu);
             return bc_pack_token(gen, i);
         }
@@ -319,6 +329,70 @@ uint32_t bc_avf_job_progress_permille(uint64_t token) {
     return p;
 }
 
+static void bc_job_finish(uint64_t token, int32_t ok, uint64_t out_bytes, uint64_t elapsed_ms, const uint8_t *err, size_t err_len) {
+    if (token == 0) return;
+    uint32_t slot = (uint32_t)(token & 0xFFu);
+    uint64_t gen = token >> 8;
+    if (slot >= BC_MAX_SLOTS) return;
+    dispatch_semaphore_t sem = nil;
+    pthread_mutex_lock(&g_reg_mu);
+    if (g_jobs[slot].used && g_jobs[slot].gen == gen) {
+        g_jobs[slot].out_bytes = out_bytes;
+        g_jobs[slot].elapsed_ms = elapsed_ms;
+        size_t n = err_len < sizeof(g_jobs[slot].err_msg) - 1 ? err_len : sizeof(g_jobs[slot].err_msg) - 1;
+        if (err && n > 0) memcpy(g_jobs[slot].err_msg, err, n);
+        g_jobs[slot].err_msg[n] = '\0';
+        atomic_store(&g_jobs[slot].state, ok ? 1 : -1);
+        sem = g_jobs[slot].done_sem;
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+    if (sem) dispatch_semaphore_signal(sem);
+}
+
+int32_t bc_avf_job_poll(
+    uint64_t token,
+    uint64_t *out_bytes,
+    uint64_t *out_elapsed_ms,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+) {
+    if (out_bytes) *out_bytes = 0;
+    if (out_elapsed_ms) *out_elapsed_ms = 0;
+    if (err_len) *err_len = 0;
+    if (token == 0) return -1;
+    uint32_t slot = (uint32_t)(token & 0xFFu);
+    uint64_t gen = token >> 8;
+    if (slot >= BC_MAX_SLOTS) return -1;
+    pthread_mutex_lock(&g_reg_mu);
+    if (!g_jobs[slot].used || g_jobs[slot].gen != gen) {
+        pthread_mutex_unlock(&g_reg_mu);
+        return -1;
+    }
+    int32_t st = atomic_load(&g_jobs[slot].state);
+    if (st != 0) {
+        if (out_bytes) *out_bytes = g_jobs[slot].out_bytes;
+        if (out_elapsed_ms) *out_elapsed_ms = g_jobs[slot].elapsed_ms;
+        bc_set_err(err_buf, err_cap, err_len, g_jobs[slot].err_msg);
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+    return st;
+}
+
+void bc_avf_job_wait(uint64_t token) {
+    if (token == 0) return;
+    uint32_t slot = (uint32_t)(token & 0xFFu);
+    uint64_t gen = token >> 8;
+    if (slot >= BC_MAX_SLOTS) return;
+    dispatch_semaphore_t sem = nil;
+    pthread_mutex_lock(&g_reg_mu);
+    if (g_jobs[slot].used && g_jobs[slot].gen == gen && atomic_load(&g_jobs[slot].state) == 0) {
+        sem = g_jobs[slot].done_sem;
+    }
+    pthread_mutex_unlock(&g_reg_mu);
+    if (sem) dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+}
+
 void bc_avf_job_destroy(uint64_t token) {
     if (token == 0) return;
     uint32_t slot = (uint32_t)(token & 0xFFu);
@@ -328,6 +402,7 @@ void bc_avf_job_destroy(uint64_t token) {
     if (g_jobs[slot].used && g_jobs[slot].gen == gen) {
         g_jobs[slot].used = 0;
         g_jobs[slot].gen = 0;
+        g_jobs[slot].done_sem = nil;
     }
     pthread_mutex_unlock(&g_reg_mu);
 }
@@ -1303,6 +1378,119 @@ int32_t bc_avf_publish_file(
     if (r == 0) return BC_OK;
     if (!allow_overwrite && saved_errno == EEXIST) return BC_ERR_EXISTS;
     return BC_ERR_IO;
+}
+
+int32_t bc_avf_start_export_async(
+    uint64_t job_token,
+    const uint8_t *src_bytes, size_t src_len,
+    uint64_t src_dev, uint64_t src_ino,
+    const uint8_t *dst_bytes, size_t dst_len,
+    const BcRangeNs *ranges, size_t range_count,
+    int32_t fast_copy,
+    uint32_t container,
+    uint32_t codec,
+    uint32_t audio_sample_rate,
+    uint32_t audio_channels,
+    int32_t allow_overwrite
+) {
+    if (job_token == 0 || !src_bytes || !dst_bytes || !ranges || range_count == 0 || range_count > BC_MAX_SEGMENTS) {
+        return BC_ERR_ARG;
+    }
+    NSString *src_path = bc_string_from_bytes(src_bytes, src_len);
+    NSString *dst_path = bc_string_from_bytes(dst_bytes, dst_len);
+    if (!src_path || !dst_path) return BC_ERR_ARG;
+    BcRangeNs *rcopy = (BcRangeNs *)malloc(range_count * sizeof(BcRangeNs));
+    if (!rcopy) return BC_ERR_IO;
+    memcpy(rcopy, ranges, range_count * sizeof(BcRangeNs));
+
+    uint32_t slot = (uint32_t)(job_token & 0xFFu);
+    uint64_t gen = job_token >> 8;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    pthread_mutex_lock(&g_reg_mu);
+    if (slot >= BC_MAX_SLOTS || !g_jobs[slot].used || g_jobs[slot].gen != gen) {
+        pthread_mutex_unlock(&g_reg_mu);
+        free(rcopy);
+        return BC_ERR_ARG;
+    }
+    g_jobs[slot].done_sem = sem;
+    pthread_mutex_unlock(&g_reg_mu);
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            uint64_t t0_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+            uint8_t ebuf[512];
+            size_t elen = 0;
+            const char *dst_c = [dst_path fileSystemRepresentation];
+            size_t dst_clen = dst_c ? strlen(dst_c) : 0;
+            uint8_t sdir[PATH_MAX];
+            size_t sdir_len = 0;
+
+            if (bc_avf_create_stage_dir((const uint8_t *)dst_c, dst_clen, sdir, sizeof(sdir) - 1, &sdir_len) != BC_OK) {
+                bc_set_err(ebuf, sizeof(ebuf), &elen, "failed to create staging directory");
+                bc_job_finish(job_token, 0, 0, 0, ebuf, elen);
+                free(rcopy);
+                return;
+            }
+            sdir[sdir_len] = '\0';
+            const char *ext = (container == BC_CONTAINER_MOV) ? "mov" : (container == BC_CONTAINER_M4V ? "m4v" : "mp4");
+            char tmpf[PATH_MAX];
+            snprintf(tmpf, sizeof(tmpf), "%s/export.%s", (char *)sdir, ext);
+            size_t tmpf_len = strlen(tmpf);
+
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:src_path] options:nil];
+            int32_t rc = BC_ERR_EXPORT;
+            if (!asset || !asset.isReadable || asset.hasProtectedContent) {
+                bc_set_err(ebuf, sizeof(ebuf), &elen, "source media unreadable or protected");
+            } else if (fast_copy) {
+                void *sp = bc_avf_prepare_fast_copy_session((__bridge const void *)asset, rcopy, range_count,
+                    (const uint8_t *)tmpf, tmpf_len, container, ebuf, sizeof(ebuf), &elen);
+                if (sp) {
+                    AVAssetExportSession *sess = (__bridge_transfer AVAssetExportSession *)sp;
+                    dispatch_semaphore_t exp_sem = dispatch_semaphore_create(0);
+                    [sess exportAsynchronouslyWithCompletionHandler:^{
+                        dispatch_semaphore_signal(exp_sem);
+                    }];
+                    BOOL cancelled_sent = NO;
+                    while (dispatch_semaphore_wait(exp_sem, dispatch_time(DISPATCH_TIME_NOW, 50000000LL)) != 0) {
+                        uint32_t pm = (uint32_t)llround((double)sess.progress * 980.0);
+                        bc_job_set_progress(job_token, pm);
+                        if (!cancelled_sent && bc_avf_job_is_cancelled(job_token)) {
+                            cancelled_sent = YES;
+                            [sess cancelExport];
+                        }
+                    }
+                    rc = bc_avf_session_error((__bridge const void *)sess, ebuf, sizeof(ebuf), &elen);
+                }
+            } else {
+                rc = bc_avf_export_precise((__bridge const void *)asset, rcopy, range_count,
+                    (const uint8_t *)tmpf, tmpf_len, container, codec, audio_sample_rate, audio_channels,
+                    job_token, ebuf, sizeof(ebuf), &elen);
+            }
+
+            uint64_t out_bytes = 0;
+            if (rc == BC_OK) {
+                if (bc_avf_file_size((const uint8_t *)tmpf, tmpf_len, &out_bytes) != BC_OK || out_bytes == 0) {
+                    rc = BC_ERR_EXPORT;
+                    bc_set_err(ebuf, sizeof(ebuf), &elen, "exported file is empty");
+                } else {
+                    int32_t prc = bc_avf_publish_file((const uint8_t *)tmpf, tmpf_len,
+                        (const uint8_t *)dst_c, dst_clen, src_dev, src_ino, allow_overwrite);
+                    if (prc != BC_OK) {
+                        rc = prc;
+                        bc_set_err(ebuf, sizeof(ebuf), &elen,
+                            prc == BC_ERR_SAME_FILE ? "refusing to overwrite source media file" :
+                            prc == BC_ERR_EXISTS ? "destination file already exists" : "failed to publish export");
+                    }
+                }
+            }
+            bc_avf_cleanup_stage_dir(sdir, sdir_len, (rc == BC_OK) ? (const uint8_t *)"" : (const uint8_t *)tmpf, (rc == BC_OK) ? 0 : tmpf_len);
+            uint64_t elapsed_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0_ns) / 1000000ULL;
+            if (rc == BC_OK) bc_job_set_progress(job_token, 1000u);
+            bc_job_finish(job_token, rc == BC_OK, out_bytes, elapsed_ms, ebuf, elen);
+            free(rcopy);
+        }
+    });
+    return BC_OK;
 }
 
 uint64_t bc_avf_process_rss_bytes(void) {

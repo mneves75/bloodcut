@@ -194,6 +194,28 @@ pub extern service AvfShim {
     fn job_cancel(token: u64) = "bc_avf_job_cancel"
     fn job_is_cancelled(token: u64) -> i32 = "bc_avf_job_is_cancelled"
     fn job_progress_permille(token: u64) -> u32 = "bc_avf_job_progress_permille"
+    fn start_export_async(
+        job_token: u64,
+        src: [u8],
+        src_dev: u64,
+        src_ino: u64,
+        dst: [u8],
+        ranges: [BcRangeNs],
+        fast_copy: i32,
+        container: u32,
+        codec: u32,
+        audio_sample_rate: u32,
+        audio_channels: u32,
+        allow_overwrite: i32,
+    ) -> i32 = "bc_avf_start_export_async"
+    fn job_poll(
+        token: u64,
+        mut out_bytes: u64,
+        mut out_elapsed_ms: u64,
+        mut err_buf: [u8],
+        mut err_len: u64,
+    ) -> i32 = "bc_avf_job_poll"
+    fn job_wait(token: u64) = "bc_avf_job_wait"
     fn job_destroy(token: u64) = "bc_avf_job_destroy"
 
     fn create_stage_dir(dst: [u8], mut out_dir: [u8], mut out_len: u64) -> i32 = "bc_avf_create_stage_dir"

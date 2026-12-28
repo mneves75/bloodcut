@@ -1,59 +1,19 @@
 namespace bloodcut
 
-@derive(Copy, Eq)
-priv enum SpikeMsg {
-    Quit
+priv struct PendingExportMeta {
+    pub path: str
+    pub mode: ExportMode
+    pub source_bytes: u64
+    pub output_dur_ns: u64
+    pub max_snap_delta_ns: u64
+    pub cuts_collapsed: u64
+    pub total_restored_ns: u64
+    pub extra_audio_tracks_dropped: u32
+    pub hdr_downconverted: bool
 }
 
-@derive(Copy)
-priv struct SpikeState {
-    pub main_slot: ui.ExternalSlot
-    pub cut_slots: [ui.ExternalSlot; 4]
-    pub thumbs: [ui.ImageId; 6]
-    pub frame_idx: u64
-}
-
-priv fn draw_spike(s: SpikeState, mut v: ui.View<SpikeMsg>) {
-    let bg = ui.Color.srgb(17u8, 18u8, 20u8, 1.0)
-    let surf = ui.Color.srgb(24u8, 26u8, 30u8, 1.0)
-    let bdr = ui.Color.srgb(45u8, 49u8, 57u8, 1.0)
-    let root_st = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.all(16.0) })
-    let card_st = v.style(ui.Style { bg: .Some(surf), border_w: 1.0, border: .Some(bdr), pad: ui.Insets.all(8.0), radius: 6.0 })
-    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
-        v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
-        v.text("hdr", "BloodCut Feasibility Spike — Visible Retina Preview (frame ${s.frame_idx})", ui.StyleId.none())
-        v.row("stage", ui.Box { gap: 12.0 }) { mut v =>
-            v.col("main", ui.Box { w: .Fixed(640.0), gap: 6.0, style: card_st }) { mut v =>
-                v.image("main_img", ui.Size { w: 624.0, h: 351.0 }, ui.ImageId.external(s.main_slot))
-                v.text("main_lbl", "Main Stage (4K HEVC -> External Slot 1)", ui.StyleId.none())
-            }
-            v.col("cuts", ui.Box { w: .Fill, gap: 8.0, style: card_st }) { mut v =>
-                v.text("cuts_lbl", "Simultaneous Cut Hover-Preview (Slots 2..5)", ui.StyleId.none())
-                v.row("cuts_r1", ui.Box { gap: 8.0 }) { mut v =>
-                    v.image("c0", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[0]))
-                    v.image("c1", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[1]))
-                }
-                v.row("cuts_r2", ui.Box { gap: 8.0 }) { mut v =>
-                    v.image("c2", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[2]))
-                    v.image("c3", ui.Size { w: 260.0, h: 146.0 }, ui.ImageId.external(s.cut_slots[3]))
-                }
-            }
-        }
-        v.row("strip", ui.Box { gap: 6.0, style: card_st }) { mut v =>
-            for i in 0..6u64 {
-                v.image("th_${i}", ui.Size { w: 196.0, h: 110.0 }, s.thumbs[i])
-            }
-        }
-    }
-}
-
-priv fn on_spike(mut _s: SpikeState, move _msg: SpikeMsg, move cmds: ui.Cmds<SpikeMsg>) -> ui.Cmds<SpikeMsg> {
-    cmds.quit()
-    move cmds
-}
-
-priv fn parse_u64_arg(s: str) -> u64 {
-    std.num.parse_u64(s) catch { _ => 0u64 }
+priv struct CutRing {
+    pub frames: Vec<DecodedFrame>
 }
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -64,50 +24,185 @@ priv fn write_line(s: str) needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_probe(path: str) -> u8 needs {
-    std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc
-} {
-    let sess = MediaSession.open(path) catch {
-        MediaError { code, message } => {
-            std.sys.Stdio.eprintln("ERROR (${code}): ${message}")
-            return 2u8
-        }
-    }
-    defer sess.close()
-    let kfs = sess.scan_keyframes() catch {
-        MediaError { code, message } => {
-            std.sys.Stdio.eprintln("ERROR keyframes (${code}): ${message}")
-            return 2u8
-        }
-    }
-    let sils = sess.detect_silences(-35.0, 500000000u64) catch {
-        MediaError { code, message } => {
-            std.sys.Stdio.eprintln("ERROR silences (${code}): ${message}")
-            return 2u8
-        }
-    }
-    let info = sess.info
-    let line = "OK codec=${codec_name(info.codec)} container=${container_name(info.container)} ${info.width}x${info.height} fps=${info.fps_num}/${info.fps_den} dur_ms=${info.duration_ns / 1000000u64} bytes=${info.file_size_bytes} audio=${info.has_audio} keyframes=${kfs.len()} silences=${sils.len()}\n"
-    write_line(line)
-    let kf_s = "KF_MS:"
-    for kf in kfs {
-        kf_s.push(" ${kf / 1000000u64}")
-    }
-    kf_s.push("\n")
-    write_line(kf_s)
-    for sl in sils {
-        let sline = "SILENCE_MS: ${sl.start_ns / 1000000u64}..${sl.end_ns / 1000000u64}\n"
-        write_line(sline)
-    }
-    0u8
+priv fn parse_u64_arg(s: str) -> u64 {
+    std.num.parse_u64(s) catch { _ => 0u64 }
 }
 
-priv fn find_snap_kf_before(kfs: [u64], t_ns: u64) -> u64 {
-    let best: u64 = 0u64
-    for kf in kfs {
-        if kf <= t_ns { best = kf }
+priv fn build_media_meta(sess: MediaSession, move kfs: Vec<u64>) -> MediaMeta {
+    let i = sess.info
+    MediaMeta {
+        path: i.path.clone(),
+        duration_ns: i.duration_ns,
+        file_size_bytes: i.file_size_bytes,
+        width: i.width,
+        height: i.height,
+        codec: i.codec,
+        container: i.container,
+        fps_num: i.fps_num,
+        fps_den: i.fps_den,
+        has_audio: i.has_audio,
+        audio_track_count: i.audio_track_count,
+        audio_sample_rate: i.audio_sample_rate,
+        audio_channels: i.audio_channels,
+        is_hdr: i.is_hdr,
+        first_pts_ns: i.first_pts_ns,
+        keyframes_ns: kfs,
     }
-    best
+}
+
+priv fn open_media_and_meta(path: str) -> (MediaSession, MediaMeta) needs {
+    AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc
+} fails { MediaError } {
+    let sess = MediaSession.open(path)?
+    errdefer sess.close()
+    let kfs = sess.scan_keyframes()?
+    let meta = build_media_meta(sess, move kfs)
+    (move sess, move meta)
+}
+
+priv fn release_old_thumbs(mut sh: ui.Window, mut s: StudioState) needs { ui.WindowHost } {
+    for i in 0..THUMB_COUNT {
+        let id = s.thumbs[i]
+        if !id.is_none() {
+            sh.release_image(id)
+            s.thumbs[i] = ui.ImageId.none()
+        }
+    }
+}
+
+priv fn decode_thumbs(sess: MediaSession, mut sh: ui.Window, mut s: StudioState) -> u64 needs { AvfShim, ui.WindowHost } {
+    release_old_thumbs(mut sh, mut s)
+    let dur = sess.info.duration_ns
+    let t0 = std.perf.now_ns()
+    for i in 0..THUMB_COUNT {
+        let ts = if dur > 0u64 { (dur * i) / THUMB_COUNT } else { 0u64 }
+        let f = sess.decode_frame(ts, false, 192u32, 108u32, PIXEL_RGBA8) catch { _ => continue }
+        s.thumbs[i] = sh.upload_image(f.pixels.view_of(), f.width.to_u64(), f.height.to_u64())
+    }
+    (std.perf.now_ns() - t0) / 1000000u64
+}
+
+priv fn decode_main_frame(sess: MediaSession, mut sh: ui.Window, s: StudioState) needs { AvfShim, ui.WindowHost } {
+    let f = sess.decode_frame(s.playhead_ns, !s.playing, 960u32, 540u32, PIXEL_BGRA8) catch { _ => return }
+    let _ = sh.upload_external(s.main_slot, f.pixels.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
+}
+
+priv fn decode_cut_page_rings(sess: MediaSession, s: StudioState, frame_count_per_cut: u64, tile_w: u32, tile_h: u32) -> Vec<CutRing> needs { AvfShim } {
+    let rings: Vec<CutRing> = []
+    let total = s.plan.proposed_cut_count()
+    let start_ix = s.cut_page * MAX_PREVIEW_TILES
+    if total <= start_ix { return rings }
+    let shown = std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
+    let n_fr = std.num.max<u64>(frame_count_per_cut, 1u64)
+
+    for local_ix in 0..shown {
+        let global_ix = start_ix + local_ix
+        let frames: Vec<DecodedFrame> = []
+        for k in 0..n_fr {
+            let phase_ms = (k * SPLICE_WINDOW_MS) / n_fr
+            let sp = splice_preview_sample(s.plan, global_ix, phase_ms, s.mode, s.media)
+            if sp.valid {
+                let f = sess.decode_frame(sp.source_ns, false, tile_w, tile_h, PIXEL_BGRA8) catch { _ => continue }
+                frames.push(move f)
+            }
+        }
+        rings.push(CutRing { frames: move frames })
+    }
+    rings
+}
+
+priv fn upload_cut_page_frames(mut sh: ui.Window, s: StudioState, rings: Vec<CutRing>) needs { ui.WindowHost } {
+    let n = std.num.min<u64>(rings.len(), MAX_PREVIEW_TILES)
+    for local_ix in 0..n {
+        let ring_v = rings.get_view(local_ix)
+        if ring_v is .Some(ring) {
+            let fcount = ring.frames.len()
+            if fcount == 0u64 { continue }
+            let f_ix = ((s.splice_phase_ms * fcount) / SPLICE_WINDOW_MS) % fcount
+            let fv = ring.frames.get_view(f_ix)
+            if fv is .Some(df) {
+                let _ = sh.upload_external(s.cut_slots[local_ix], df.pixels.view_of(), df.width.to_u64(), df.height.to_u64(), ui.PixelOrder.Bgra8)
+            }
+        }
+    }
+}
+
+priv fn hovered_cut_index_in(hov: ui.Id, deck_id: ui.Id, deck_cols: u64, start_ix: u64, shown: u64) -> Option<u64> {
+    for local_ix in 0..shown {
+        let r = local_ix / deck_cols
+        let card = deck_id.child("cut_row_${r}").child("cut_${local_ix}")
+        if hov == card
+            || hov == card.child("tile_${local_ix}")
+            || hov == card.child("cmeta_${local_ix}")
+            || hov == card.child("cmeta_${local_ix}").child("cr_${local_ix}")
+            || hov == card.child("cmeta_${local_ix}").child("co_${local_ix}")
+            || hov == card.child("cmeta_${local_ix}").child("ck_${local_ix}")
+            || hov == card.child("cmeta_${local_ix}").child("csp_${local_ix}")
+            || hov == card.child("cd_${local_ix}")
+        {
+            return .Some(start_ix + local_ix)
+        }
+    }
+    .None
+}
+
+priv fn hovered_cut_index(scene: ui.Scene<AppMsg>, s: StudioState) -> Option<u64> {
+    if !s.has_media { return .None }
+    let hov = scene.hovered()
+    if hov == ui.Id.none() { return .None }
+    let total = s.plan.proposed_cut_count()
+    let start_ix = s.cut_page * MAX_PREVIEW_TILES
+    if total <= start_ix { return .None }
+    let shown = std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
+    let d1 = hovered_cut_index_in(hov, ui.key("root").child("workspace").child("cut_deck"), 3u64, start_ix, shown)
+    if d1 is .Some(_) { return d1 }
+    hovered_cut_index_in(hov, ui.key("root").child("cut_deck"), 4u64, start_ix, shown)
+}
+
+priv fn try_load_media(
+    path: str,
+    mut sess_vec: Vec<MediaSession>,
+    mut sh: ui.Window,
+    mut state: StudioState,
+    mut cut_rings: Vec<CutRing>,
+    mut ring_gen_loaded: u64,
+    mut scene: ui.Scene<AppMsg>,
+) needs { AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc, ui.WindowHost } {
+    if path.is_empty() { return }
+    try {
+        let (new_sess, new_meta) = open_media_and_meta(path)?
+        while sess_vec.len_linear() > 0u64 {
+            let prev = sess_vec.pop_linear() catch { _ => break }
+            prev.close()
+        }
+        sess_vec.push_linear(move new_sess)
+        let _ = sh.set_title("BloodCut — ${new_meta.path}")
+        state.load_media(move new_meta)
+        if sess_vec.len_linear() > 0u64 {
+            let active = sess_vec.view_linear()[0]
+            let _ = decode_thumbs(active, mut sh, mut state)
+            decode_main_frame(active, mut sh, state)
+            state.want_decode_main = false
+        }
+        cut_rings.clear()
+        ring_gen_loaded = 0u64
+        scene.invalidate()
+    } catch {
+        MediaError { code: _, message } => {
+            state.error_msg = message
+            scene.invalidate()
+        }
+    }
+}
+
+priv fn default_export_name(src_path: str, mode: ExportMode) -> str {
+    let parts = src_path.split("/")
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { "clip.mp4" }
+    let low = base.lower()
+    let ext = if low.ends_with(".mov") { "mov" } else if low.ends_with(".m4v") { "m4v" } else { "mp4" }
+    let stem = if base.len() > ext.len() + 1u64 { base[0..(base.len() - ext.len() - 1u64)].clone() } else { base }
+    let tag = if mode is .FastCopy { "fast" } else { "precise" }
+    "${stem}-${tag}.${ext}"
 }
 
 priv fn parse_ranges_csv(spec: str, dur_ns: u64) -> Vec<BcRangeNs> {
@@ -129,182 +224,508 @@ priv fn parse_ranges_csv(spec: str, dur_ns: u64) -> Vec<BcRangeNs> {
     out
 }
 
-priv fn run_export(src: str, dst: str, spec: str, fast: bool) -> u8 needs {
+priv fn run_probe(path: str) -> u8 needs {
+    std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc
+} {
+    let sess = MediaSession.open(path) catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR (${code}): ${message}")
+            return 2u8
+        }
+    }
+    defer sess.close()
+    let kfs = sess.scan_keyframes() catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR keyframes (${code}): ${message}")
+            return 2u8
+        }
+    }
+    let sils = sess.detect_silences(-35.0, 600000000u64) catch {
+        MediaError { code, message } => {
+            std.sys.Stdio.eprintln("ERROR silences (${code}): ${message}")
+            return 2u8
+        }
+    }
+    let i = sess.info
+    write_line("OK codec=${codec_name(i.codec)} container=${container_name(i.container)} ${i.width}x${i.height} fps=${i.fps_num}/${i.fps_den} dur_ms=${i.duration_ns / 1000000u64} bytes=${i.file_size_bytes} audio=${i.has_audio} audio_tracks=${i.audio_track_count} audio_rate=${i.audio_sample_rate} audio_ch=${i.audio_channels} hdr=${i.is_hdr} first_pts_ms=${i.first_pts_ns / 1000000u64} keyframes=${kfs.len()} silences=${sils.len()}\n")
+    let kf_s = "KF_MS:"
+    for kf in kfs { kf_s.push(" ${kf / 1000000u64}") }
+    kf_s.push("\n")
+    write_line(kf_s)
+    for sl in sils {
+        write_line("SILENCE_MS: ${sl.start_ns / 1000000u64}..${sl.end_ns / 1000000u64}\n")
+    }
+    0u8
+}
+
+priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrite: bool) -> u8 needs {
     std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc, objc.BlockRuntime
 } {
-    let sess = MediaSession.open(src) catch {
+    if validate_export_target(src, dst) is .Err(msg) {
+        std.sys.Stdio.eprintln("ERROR target: ${msg}")
+        return 2u8
+    }
+    let (sess, meta) = open_media_and_meta(src) catch {
         MediaError { code, message } => {
             std.sys.Stdio.eprintln("ERROR open (${code}): ${message}")
             return 2u8
         }
     }
     defer sess.close()
-    let raw_ranges = parse_ranges_csv(spec, sess.info.duration_ns)
+
+    let raw_ranges = parse_ranges_csv(spec, meta.duration_ns)
     if raw_ranges.len() == 0u64 {
         std.sys.Stdio.eprintln("ERROR: invalid ranges")
         return 2u8
     }
-    let use_ranges: Vec<BcRangeNs> = []
+
     if fast {
-        let kfs = sess.scan_keyframes() catch {
-            MediaError { code, message } => {
-                std.sys.Stdio.eprintln("ERROR kf (${code}): ${message}")
-                return 2u8
-            }
-        }
+        // Build CutPlan so overlap resolution and disclosure use the exact same engine as the UI.
+        let plan = CutPlan.new(meta.duration_ns)
+        let segs: Vec<CutSegment> = []
+        let cursor: u64 = 0u64
         for r in raw_ranges {
-            let snapped_s = find_snap_kf_before(kfs.view_of(), r.start_ns)
-            let delta_ms = (r.start_ns - snapped_s) / 1000000u64
-            write_line("SNAP start_req_ms=${r.start_ns / 1000000u64} snapped_ms=${snapped_s / 1000000u64} delta_ms=-${delta_ms}\n")
-            use_ranges.push(BcRangeNs { start_ns: snapped_s, end_ns: r.end_ns })
+            if r.start_ns > cursor {
+                segs.push(CutSegment { start_ns: cursor, end_ns: r.start_ns, keep: false, origin: .Manual })
+            }
+            segs.push(CutSegment { start_ns: r.start_ns, end_ns: r.end_ns, keep: true, origin: .Manual })
+            cursor = r.end_ns
         }
-        let stats = sess.export_fast_copy(use_ranges.view_of(), dst, 0u64, false) catch {
+        if cursor < meta.duration_ns {
+            segs.push(CutSegment { start_ns: cursor, end_ns: meta.duration_ns, keep: false, origin: .Manual })
+        }
+        plan.segments = segs
+        let fp = plan.resolve_fast_copy(meta.keyframes_ns.view_of())
+        for rr in fp.ranges {
+            write_line("SNAP req_ms=${rr.req_start_ns / 1000000u64}..${rr.req_end_ns / 1000000u64} snapped_ms=${rr.start_ns / 1000000u64}..${rr.end_ns / 1000000u64} delta_ms=-${rr.snap_delta_start_ns / 1000000u64}\n")
+        }
+        if fp.cuts_collapsed > 0u64 {
+            write_line("OVERLAP cuts_collapsed=${fp.cuts_collapsed} restored_ms=${fp.total_restored_ns / 1000000u64}\n")
+        }
+        let bc = to_bc_ranges(fp.ranges.view_of())
+        let stats = sess.export_fast_copy(bc.view_of(), dst, 0u64, allow_overwrite) catch {
             MediaError { code, message } => {
                 std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
                 return 3u8
             }
         }
-        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} extra_audio_dropped=${stats.extra_audio_tracks_dropped}\n")
+        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} max_snap_ms=${fp.max_snap_delta_ns / 1000000u64} cuts_collapsed=${fp.cuts_collapsed} extra_audio_dropped=${stats.extra_audio_tracks_dropped}\n")
         0u8
     } else {
-        let stats = sess.export_precise(raw_ranges.view_of(), dst, 0u64, false) catch {
+        let stats = sess.export_precise(raw_ranges.view_of(), dst, 0u64, allow_overwrite) catch {
             MediaError { code, message } => {
                 std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
                 return 3u8
             }
         }
-        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} hdr_downconverted=${stats.hdr_downconverted}\n")
+        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} hdr_downconverted=${stats.hdr_downconverted} extra_audio_dropped=${stats.extra_audio_tracks_dropped}\n")
         0u8
     }
 }
 
-priv fn run_bench(path: str, shot_path: str) -> u8 needs {
+priv fn sort_u64(mut xs: Vec<u64>) {
+    let n = xs.len()
+    for i in 1..n {
+        let key = xs[i]
+        let j = i
+        while j > 0u64 && xs[j - 1u64] > key {
+            xs[j] = xs[j - 1u64]
+            j -= 1u64
+        }
+        xs[j] = key
+    }
+}
+
+priv fn run_bench(
+    path: str,
+    shot_path: str,
+    win_w: f32,
+    win_h: f32,
+    num_cuts: u64,
+    preview_frames: u64,
+) -> u8 needs {
     std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc, ui.WindowHost
 } {
-    let sess = MediaSession.open(path) catch {
+    let t_start = std.perf.now_ns()
+    let (sess, meta) = open_media_and_meta(path) catch {
         MediaError { code, message } => {
             std.sys.Stdio.eprintln("ERROR open (${code}): ${message}")
             return 2u8
         }
     }
     defer sess.close()
-    let dur = sess.info.duration_ns
+    let open_ms = (std.perf.now_ns() - t_start) / 1000000u64
 
-    let sh = ui.Window.open(1280.0, 760.0, "BloodCut Spike", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    let sh = ui.Window.open(win_w, win_h, "BloodCut", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() {
         std.sys.Stdio.eprintln("ERROR: failed to open Retina window")
         return 4u8
     }
     defer sh.close()
 
-    // 1. Live thumbnail strip generation (12 thumbnails)
-    let t_th0 = std.perf.now_ns()
-    let img_ids: [ui.ImageId; 6] = [
-        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
-        ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
-    ]
-    for i in 0..12u64 {
-        let ts = (dur * i) / 12u64
-        let f = sess.decode_frame(ts, false, 192u32, 108u32, PIXEL_RGBA8) catch {
-            MediaError { code: _, message } => {
-                std.sys.Stdio.eprintln("ERROR thumb: ${message}")
-                return 5u8
-            }
-        }
-        if i < 6u64 {
-            img_ids[i] = sh.upload_image(f.pixels.view_of(), f.width.to_u64(), f.height.to_u64())
+    let state = StudioState.new()
+    state.load_media(move meta)
+    // Populate proposed cuts for realistic simultaneous hover-to-preview benchmarking.
+    let dur = state.media.duration_ns
+    let cuts_to_make = std.num.max<u64>(num_cuts, 1u64)
+    let span = dur / (cuts_to_make * 2u64 + 1u64)
+    let proposals: Vec<BcRangeNs> = []
+    for i in 0..cuts_to_make {
+        let a = span * (i * 2u64 + 1u64)
+        let b = a + std.num.max<u64>(span, 300000000u64)
+        if b < dur {
+            proposals.push(BcRangeNs { start_ns: a, end_ns: b })
         }
     }
-    let thumb_ms = (std.perf.now_ns() - t_th0) / 1000000u64
+    let applied = state.plan.apply_silence_proposals(proposals.view_of(), state.media)
+    state.preview_all = true
+    state.playhead_ns = dur / 3u64
 
-    let main_slot = ui.ExternalSlot { raw: 1u32 }
-    let cut_slots: [ui.ExternalSlot; 4] = [
-        ui.ExternalSlot { raw: 2u32 },
-        ui.ExternalSlot { raw: 3u32 },
-        ui.ExternalSlot { raw: 4u32 },
-        ui.ExternalSlot { raw: 5u32 },
-    ]
-    let state = SpikeState { main_slot, cut_slots, thumbs: img_ids, frame_idx: 0u64 }
-    let scene = ui.Scene.open<SpikeMsg>(64, 1280.0, 760.0)
-    let text = ui.OutlineText { advance: 8.0 }
+    let thumb_ms = decode_thumbs(sess, mut sh, mut state)
+    let scene = ui.Scene.open<AppMsg>(128, win_w, win_h)
+    let text = ui.OutlineText { advance: 7.5 }
 
-    // 2. Scrub latency (20 seek+decode+upload+present cycles)
-    let scrub_total_ns: u64 = 0u64
-    let scrub_max_ns: u64 = 0u64
+    // 20 scrub seek+decode+upload+present cycles -> p50 / p95 / mean / max
+    let scrub_us: Vec<u64> = []
+    let scrub_sum_us: u64 = 0u64
     for i in 0..20u64 {
         let t0 = std.perf.now_ns()
-        let ts = (dur * (i * 3u64 % 20u64)) / 20u64
-        let f = sess.decode_frame(ts, false, 640u32, 360u32, PIXEL_BGRA8) catch {
-            MediaError { code: _, message } => {
-                std.sys.Stdio.eprintln("ERROR scrub: ${message}")
-                return 5u8
-            }
-        }
-        let _ = sh.upload_external(main_slot, f.pixels.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
-        state.frame_idx = i
-        let kind = scene.step_with(state, mut sh, text, draw_spike)
-        if !(kind is ui.engine.FrameKind.Idle) {
-            let _ = sh.present(mut scene, kind, scene.wants_frame())
-        }
-        let dt = std.perf.now_ns() - t0
-        scrub_total_ns += dt
-        if dt > scrub_max_ns { scrub_max_ns = dt }
-    }
-
-    // 3. Pre-decode 4 simultaneous cut preview tiles (8 frames each @ 260x146)
-    let cut_frames: Vec<DecodedFrame> = []
-    for c in 0..4u64 {
-        let center = (dur * (c + 1u64)) / 5u64
-        for k in 0..8u64 {
-            let off = k * 120000000u64
-            let ts = if center + off < dur { center + off } else { dur - 1000000u64 }
-            let f = sess.decode_frame(ts, false, 260u32, 146u32, PIXEL_BGRA8) catch {
-                MediaError { code: _, message } => {
-                    std.sys.Stdio.eprintln("ERROR tile: ${message}")
-                    return 5u8
-                }
-            }
-            cut_frames.push(f)
-        }
-    }
-
-    // 4. Simultaneous 4-cut hover-to-preview upload+present throughput (60 frames)
-    let t_p0 = std.perf.now_ns()
-    for fr in 0..60u64 {
-        let kf = fr % 8u64
-        for c in 0..4u64 {
-            let idx = c * 8u64 + kf
-            let fv = cut_frames.get_view(idx)
-            if fv is .Some(df) {
-                let _ = sh.upload_external(cut_slots[c], df.pixels.view_of(), df.width.to_u64(), df.height.to_u64(), ui.PixelOrder.Bgra8)
-            }
-        }
-        state.frame_idx = fr
+        state.playhead_ns = (dur * ((i * 7u64) % 20u64)) / 20u64
+        decode_main_frame(sess, mut sh, state)
         scene.invalidate()
-        let kind = scene.step_with(state, mut sh, text, draw_spike)
+        let kind = scene.step_with(state, mut sh, text, draw_studio)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+        let dt_us = (std.perf.now_ns() - t0) / 1000u64
+        scrub_us.push(dt_us)
+        scrub_sum_us += dt_us
+    }
+    sort_u64(mut scrub_us)
+    let p50_ms = scrub_us[10] / 1000u64
+    let p95_ms = scrub_us[18] / 1000u64
+    let mean_ms = (scrub_sum_us / 20u64) / 1000u64
+    let max_ms = scrub_us[19] / 1000u64
+
+    // Pre-decode 24 fps splice-jump rings (24 frames @ 256x144 BGRA8) for all visible proposed cuts.
+    let t_ring0 = std.perf.now_ns()
+    let rings = decode_cut_page_rings(sess, state, SPLICE_FRAMES, 256u32, 144u32)
+    let ring_decode_ms = (std.perf.now_ns() - t_ring0) / 1000000u64
+
+    // Drive simultaneous hover-to-preview upload+present loop.
+    let t_prev0 = std.perf.now_ns()
+    let pframes = std.num.max<u64>(preview_frames, 1u64)
+    for fr in 0..pframes {
+        state.splice_phase_ms = ((fr * 1000u64) / SPLICE_FRAMES) % SPLICE_WINDOW_MS
+        upload_cut_page_frames(mut sh, state, rings)
+        scene.invalidate()
+        let kind = scene.step_with(state, mut sh, text, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
         }
     }
-    let prev_ms = (std.perf.now_ns() - t_p0) / 1000000u64
+    let prev_ms = (std.perf.now_ns() - t_prev0) / 1000000u64
     let px = sh.pixel_size()
     let rss_mb = AvfShim.process_rss_bytes() / (1024u64 * 1024u64)
 
     if !shot_path.is_empty() {
+        state.splice_phase_ms = 510u64
+        upload_cut_page_frames(mut sh, state, rings)
+        scene.invalidate()
+        let kind = scene.step_with(state, mut sh, text, draw_studio)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
         let _ = sh.screenshot(shot_path)
     }
 
-    let scrub_mean_ms = (scrub_total_ns / 20u64) / 1000000u64
-    let scrub_max_ms = scrub_max_ns / 1000000u64
-    let report = "BENCH pixel=${px.w}x${px.h} rss_mb=${rss_mb} thumb12_ms=${thumb_ms} scrub_mean_ms=${scrub_mean_ms} scrub_max_ms=${scrub_max_ms} preview4x60_ms=${prev_ms}\n"
-    write_line(report)
+    release_old_thumbs(mut sh, mut state)
+    write_line("BENCH win=${win_w.to_u64()}x${win_h.to_u64()} pixel=${px.w}x${px.h} open_ms=${open_ms} rss_mb=${rss_mb} thumb12_ms=${thumb_ms} cuts=${applied} rings_loaded=${rings.len()} ring24_decode_ms=${ring_decode_ms} scrub_p50_ms=${p50_ms} scrub_p95_ms=${p95_ms} scrub_mean_ms=${mean_ms} scrub_max_ms=${max_ms} preview_frames=${pframes} preview_ms=${prev_ms}\n")
+    0u8
+}
+
+priv fn run_live_app(initial_file: str) -> u8 needs {
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    AvfObjc,
+    AvfShim,
+    objc.AutoreleasePool,
+    objc.ObjcArc,
+    objc.BlockRuntime,
+    ui.WindowHost,
+    ui.desktop.Host
+} {
+    let win_w: f32 = 1280.0
+    let win_h: f32 = 800.0
+    let sh = ui.Window.open(win_w, win_h, "BloodCut", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("ERROR: failed to open BloodCut window")
+        return 2u8
+    }
+    defer sh.close()
+    let _ = sh.set_min_size(860.0, 620.0)
+
+    let state = StudioState.new()
+    let scene = ui.Scene.open<AppMsg>(128, win_w, win_h)
+    let text = ui.OutlineText { advance: 7.5 }
+    let sess_vec: Vec<MediaSession> = Vec.new_linear<MediaSession>()
+    let cut_rings: Vec<CutRing> = []
+    let ring_gen_loaded: u64 = 0u64
+    let active_job_token: u64 = 0u64
+    let pending_meta: Option<PendingExportMeta> = .None
+
+    if !initial_file.is_empty() {
+        try_load_media(initial_file, mut sess_vec, mut sh, mut state, mut cut_rings, mut ring_gen_loaded, mut scene)
+    }
+
+    let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let open = true
+
+    while open {
+        // 1. Poll window events (shorter wait while animating preview or exporting).
+        let wait_ms: u64 = if state.is_preview_active() || state.playing || state.exporting { 16u64 } else { 100u64 }
+        open = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
+            sh.poll_inputs_with(wait_ms, mut into, mut scene, mut state, text, draw_studio, update_studio)
+        }
+        if !open { break }
+
+        // 2. Sync live hover over any Cut Card to drive simultaneous preview.
+        let hov_cut = hovered_cut_index(scene, state)
+        if hov_cut != state.hovered_cut {
+            state.hovered_cut = hov_cut
+            scene.invalidate()
+        }
+
+        // 3. Advance playback & 24 fps splice preview clock.
+        if state.playing || (state.is_preview_active() && state.plan.proposed_cut_count() > 0u64) {
+            let c = ui.Cmds.new<AppMsg>()
+            let _ = update_studio(mut state, .Tick { now_ns: std.perf.now_ns() }, move c)
+            scene.invalidate()
+        }
+
+        // 4. Service side-effect intents raised by `update_studio`.
+        if state.want_open_dialog {
+            state.want_open_dialog = false
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Open Video"),
+                prompt: .Some("Open"),
+                allowed_extensions: ["mp4", "mov", "m4v"],
+            }
+            let picked = ui.desktop.open_files(opts) catch { _ => .None }
+            if picked is .Some(paths) && paths.len() > 0u64 {
+                try_load_media(paths[0], mut sess_vec, mut sh, mut state, mut cut_rings, mut ring_gen_loaded, mut scene)
+            }
+        }
+        if state.want_paste_path {
+            state.want_paste_path = false
+            let pasted = ui.desktop.clipboard_read_files() catch { _ => [] }
+            if pasted.len() > 0u64 {
+                try_load_media(pasted[0], mut sess_vec, mut sh, mut state, mut cut_rings, mut ring_gen_loaded, mut scene)
+            }
+        }
+        if state.want_auto_pauses {
+            state.want_auto_pauses = false
+            if sess_vec.len_linear() > 0u64 {
+                let active = sess_vec.view_linear()[0]
+                try {
+                    let sils = active.detect_silences(-35.0, 600000000u64)?
+                    let added = state.plan.apply_silence_proposals(sils.view_of(), state.media)
+                    state.status_msg = "Proposed ${added} silent pause cut(s)"
+                    state.want_decode_page = true
+                    state.decode_page_gen += 1u64
+                    scene.invalidate()
+                } catch {
+                    MediaError { code: _, message } => {
+                        state.error_msg = message
+                        scene.invalidate()
+                    }
+                }
+            }
+        }
+        if !state.want_reveal_path.is_empty() {
+            let rp = state.want_reveal_path.clone()
+            state.want_reveal_path = ""
+            ui.desktop.reveal_file(rp) catch { _ => () }
+        }
+        if state.want_haptic {
+            state.want_haptic = false
+            let _ = sh.haptic(ui.HAPTIC_ALIGNMENT)
+        }
+        if state.want_cancel_export {
+            state.want_cancel_export = false
+            if active_job_token != 0u64 {
+                AvfShim.job_cancel(active_job_token)
+            }
+        }
+        if state.want_export_dialog {
+            state.want_export_dialog = false
+            if state.has_media && !state.exporting {
+                let save_opts = ui.desktop.SaveFileOptions {
+                    title: .Some(if state.mode is .FastCopy { "Fast Copy Export" } else { "Precise Export (VideoToolbox)" }),
+                    prompt: .Some("Export"),
+                    default_name: .Some(default_export_name(state.media.path, state.mode)),
+                    allowed_extensions: ["mp4", "mov", "m4v"],
+                }
+                let saved = ui.desktop.save_file(save_opts) catch { _ => .None }
+                if saved is .Some(dst) {
+                    if validate_export_target(state.media.path, dst) is .Err(msg) {
+                        state.error_msg = msg
+                        scene.invalidate()
+                    } else {
+                        let exp_src = state.media.path.clone()
+                        let exp_dst = dst.clone()
+                        let exp_mode = state.mode
+                        let fp = state.plan.resolve_fast_copy(state.media.keyframes_ns.view_of())
+                        let resolved = if exp_mode is .FastCopy { fp.ranges.clone() } else { state.plan.resolve_precise() }
+                        let exp_dur = if exp_mode is .FastCopy { fp.kept_duration_ns } else { state.plan.kept_duration_ns() }
+                        let max_snap = if exp_mode is .FastCopy { fp.max_snap_delta_ns } else { 0u64 }
+                        let collapsed = if exp_mode is .FastCopy { fp.cuts_collapsed } else { 0u64 }
+                        let restored = if exp_mode is .FastCopy { fp.total_restored_ns } else { 0u64 }
+                        let bc_ranges = to_bc_ranges(resolved.view_of())
+                        let src_dev = if sess_vec.len_linear() > 0u64 { sess_vec.view_linear()[0].info.src_dev } else { 0u64 }
+                        let src_ino = if sess_vec.len_linear() > 0u64 { sess_vec.view_linear()[0].info.src_ino } else { 0u64 }
+                        let src_b = std.bytes.of_str(exp_src)
+                        let dst_b = std.bytes.of_str(exp_dst)
+                        let fast_i: i32 = if exp_mode is .FastCopy { 1i32 } else { 0i32 }
+                        let out_cont = container_for_path(exp_dst)
+                        let job = AvfShim.job_create()
+                        let src_rc = AvfShim.start_export_async(
+                            job,
+                            src_b.view_of(),
+                            src_dev,
+                            src_ino,
+                            dst_b.view_of(),
+                            bc_ranges.view_of(),
+                            fast_i,
+                            out_cont,
+                            state.media.codec,
+                            state.media.audio_sample_rate,
+                            state.media.audio_channels,
+                            1i32,
+                        )
+                        if src_rc != BC_OK {
+                            AvfShim.job_destroy(job)
+                            state.error_msg = "failed to start background export"
+                        } else {
+                            let extra_a: u32 = if state.media.audio_track_count > 1u32 { state.media.audio_track_count - 1u32 } else { 0u32 }
+                            active_job_token = job
+                            pending_meta = .Some(PendingExportMeta {
+                                path: exp_dst.clone(),
+                                mode: exp_mode,
+                                source_bytes: state.media.file_size_bytes,
+                                output_dur_ns: exp_dur,
+                                max_snap_delta_ns: max_snap,
+                                cuts_collapsed: collapsed,
+                                total_restored_ns: restored,
+                                extra_audio_tracks_dropped: extra_a,
+                                hdr_downconverted: exp_mode is .PreciseExport && state.media.is_hdr,
+                            })
+                            state.exporting = true
+                            state.export_permille = 0u32
+                        }
+                        scene.invalidate()
+                    }
+                }
+            }
+        }
+
+        // 5. Poll background export progress / completion.
+        if state.exporting && active_job_token != 0u64 {
+            let p = AvfShim.job_progress_permille(active_job_token)
+            if p != state.export_permille {
+                state.export_permille = p
+                scene.invalidate()
+            }
+            let out_bytes: u64 = 0u64
+            let elapsed_ms: u64 = 0u64
+            let err_buf: Vec<u8> = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
+            let err_len: u64 = 0u64
+            let pst = {
+                let es = err_buf.slice_mut(0u64, ERR_BUF_BYTES)
+                AvfShim.job_poll(active_job_token, mut out_bytes, mut elapsed_ms, mut es, mut err_len)
+            }
+            if pst != 0i32 {
+                AvfShim.job_wait(active_job_token)
+                AvfShim.job_destroy(active_job_token)
+                active_job_token = 0u64
+                state.exporting = false
+                state.export_permille = 0u32
+                let pm_opt = std.mem.replace(mut pending_meta, .None)
+                if pst == 1i32 {
+                    if pm_opt is .Some(pm) {
+                        state.receipt = .Some(ExportReceipt {
+                            path: pm.path,
+                            mode: pm.mode,
+                            elapsed_ms,
+                            output_bytes: out_bytes,
+                            source_bytes: pm.source_bytes,
+                            output_dur_ns: pm.output_dur_ns,
+                            max_snap_delta_ns: pm.max_snap_delta_ns,
+                            cuts_collapsed: pm.cuts_collapsed,
+                            total_restored_ns: pm.total_restored_ns,
+                            extra_audio_tracks_dropped: pm.extra_audio_tracks_dropped,
+                            hdr_downconverted: pm.hdr_downconverted,
+                        })
+                        state.status_msg = "Exported in ${elapsed_ms}ms"
+                    }
+                } else {
+                    let n = std.num.min<u64>(err_len, ERR_BUF_BYTES)
+                    state.error_msg = if n > 0u64 {
+                        std.text.from_utf8_slice(err_buf.view_of()[0..n]) catch { _ => "Export failed" }
+                    } else {
+                        "Export failed"
+                    }
+                }
+                scene.invalidate()
+            }
+        }
+
+        // 6. Decode main preview frame & active cut page rings (24 fps) lazily.
+        if state.want_decode_main {
+            state.want_decode_main = false
+            if sess_vec.len_linear() > 0u64 {
+                let active = sess_vec.view_linear()[0]
+                decode_main_frame(active, mut sh, state)
+                scene.invalidate()
+            }
+        }
+        if (state.want_decode_page || ring_gen_loaded != state.decode_page_gen) && state.is_preview_active() {
+            state.want_decode_page = false
+            if sess_vec.len_linear() > 0u64 {
+                let active = sess_vec.view_linear()[0]
+                cut_rings = decode_cut_page_rings(active, state, SPLICE_FRAMES, 256u32, 144u32)
+                ring_gen_loaded = state.decode_page_gen
+                upload_cut_page_frames(mut sh, state, cut_rings)
+                scene.invalidate()
+            }
+        } else if state.is_preview_active() && cut_rings.len() > 0u64 {
+            upload_cut_page_frames(mut sh, state, cut_rings)
+        }
+
+        let kind = scene.step_with(state, mut sh, text, draw_studio)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut scene, kind, scene.wants_frame())
+        }
+    }
+
+    if active_job_token != 0u64 {
+        AvfShim.job_cancel(active_job_token)
+        AvfShim.job_wait(active_job_token)
+        AvfShim.job_destroy(active_job_token)
+    }
+    release_old_thumbs(mut sh, mut state)
+    sess_vec.drain_with() { move active => active.close() }
     0u8
 }
 
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
+        std.tasks.PoolTasks,
         ui.WindowHost,
+        ui.desktop.DesktopSys,
+        ui.desktop.Host.Live,
         AvfObjc,
         AvfShim,
         objc.Runtime,
@@ -320,16 +741,31 @@ pub fn main() -> u8 {
             return run_probe(args[1])
         }
         if args.len() >= 4u64 && args[0] == "--export-fast" {
-            return run_export(args[1], args[2], args[3], true)
+            let ov = args.len() >= 5u64 && args[4] == "--overwrite"
+            return run_export_cli(args[1], args[2], args[3], true, ov)
         }
         if args.len() >= 4u64 && args[0] == "--export-precise" {
-            return run_export(args[1], args[2], args[3], false)
+            let ov = args.len() >= 5u64 && args[4] == "--overwrite"
+            return run_export_cli(args[1], args[2], args[3], false, ov)
         }
         if args.len() >= 2u64 && args[0] == "--benchmark" {
-            let shot = if args.len() >= 4u64 && args[2] == "--screenshot" { args[3] } else { "" }
-            return run_bench(args[1], shot)
+            let shot = ""
+            let w: f32 = 1280.0
+            let h: f32 = 800.0
+            let cuts: u64 = 4u64
+            let frames: u64 = 48u64
+            let i: u64 = 2u64
+            while i + 1u64 < args.len() {
+                if args[i] == "--screenshot" { shot = args[i + 1u64].clone() }
+                else if args[i] == "--width" { w = parse_u64_arg(args[i + 1u64]).to_f32() }
+                else if args[i] == "--height" { h = parse_u64_arg(args[i + 1u64]).to_f32() }
+                else if args[i] == "--cuts" { cuts = parse_u64_arg(args[i + 1u64]) }
+                else if args[i] == "--frames" { frames = parse_u64_arg(args[i + 1u64]) }
+                i += 2u64
+            }
+            return run_bench(args[1], shot, w, h, cuts, frames)
         }
-        std.sys.Stdio.eprintln("usage: bloodcut --probe <file> | --export-fast <src> <dst> <a-b,...> | --export-precise <src> <dst> <a-b,...> | --benchmark <file> [--screenshot <png>]")
-        1u8
+        let initial = if args.len() >= 1u64 { args[0].clone() } else { "" }
+        run_live_app(initial)
     }
 }

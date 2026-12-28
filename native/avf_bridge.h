@@ -160,6 +160,29 @@ uint64_t bc_avf_job_create(void);
 void bc_avf_job_cancel(uint64_t token);
 int32_t bc_avf_job_is_cancelled(uint64_t token);
 uint32_t bc_avf_job_progress_permille(uint64_t token);
+int32_t bc_avf_start_export_async(
+    uint64_t job_token,
+    const uint8_t *src_bytes, size_t src_len,
+    uint64_t src_dev, uint64_t src_ino,
+    const uint8_t *dst_bytes, size_t dst_len,
+    const BcRangeNs *ranges, size_t range_count,
+    int32_t fast_copy,
+    uint32_t container,
+    uint32_t codec,
+    uint32_t audio_sample_rate,
+    uint32_t audio_channels,
+    int32_t allow_overwrite
+);
+// Returns 0 = running, 1 = done (succeeded), -1 = done (failed/cancelled).
+int32_t bc_avf_job_poll(
+    uint64_t token,
+    uint64_t *out_bytes,
+    uint64_t *out_elapsed_ms,
+    uint8_t *err_buf,
+    size_t err_cap,
+    size_t *err_len
+);
+void bc_avf_job_wait(uint64_t token);
 void bc_avf_job_destroy(uint64_t token);
 
 // Private sibling staging dir (mkdtemp 0700) + RENAME_EXCL publication + open-time identity check.
