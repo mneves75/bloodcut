@@ -1,0 +1,571 @@
+namespace bloodcut
+
+pub const MAX_PREVIEW_TILES: u64 = 12u64
+pub const SPLICE_WINDOW_MS: u64 = 1000u64
+pub const SPLICE_HALF_NS: u64 = 500000000u64
+pub const SPLICE_FRAMES: u64 = 24u64
+pub const SPLICE_FLASH_MS: u64 = 85u64
+pub const MIN_SEGMENT_NS: u64 = 100000000u64
+pub const MAX_UNDO_STEPS: u64 = 64u64
+
+@derive(Copy, Eq, Show)
+pub enum ExportMode {
+    FastCopy
+    PreciseExport
+}
+
+@derive(Copy, Eq, Show)
+pub enum SegmentOrigin {
+    Manual
+    SilencePause
+}
+
+@derive(Copy, Eq, Show)
+pub struct CutSegment {
+    pub start_ns: u64
+    pub end_ns: u64
+    pub keep: bool
+    pub origin: SegmentOrigin = .Manual
+}
+
+@derive(Copy, Eq, Show)
+pub struct ResolvedRange {
+    pub start_ns: u64
+    pub end_ns: u64
+    pub req_start_ns: u64
+    pub req_end_ns: u64
+    pub snap_delta_start_ns: u64
+}
+
+@derive(Eq, Show)
+pub struct FastCopyPlan {
+    pub ranges: Vec<ResolvedRange>
+    pub max_snap_delta_ns: u64
+    pub cuts_collapsed: u64
+    pub total_restored_ns: u64
+    pub kept_duration_ns: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct SpliceSample {
+    pub valid: bool
+    pub source_ns: u64
+    pub in_post_cut: bool
+    pub splice_flash: bool
+    pub snap_delta_ns: u64
+    pub frame_idx: u64
+    pub cut_start_ns: u64
+    pub cut_end_ns: u64
+    pub segment_idx: u64
+}
+
+@derive(Eq, Show)
+pub struct MediaMeta {
+    pub path: str
+    pub duration_ns: u64
+    pub file_size_bytes: u64
+    pub width: u32
+    pub height: u32
+    pub codec: u32
+    pub container: u32
+    pub fps_num: u32
+    pub fps_den: u32
+    pub has_audio: bool
+    pub audio_track_count: u32
+    pub audio_sample_rate: u32
+    pub audio_channels: u32
+    pub is_hdr: bool
+    pub first_pts_ns: u64
+    pub keyframes_ns: Vec<u64>
+}
+
+pub fn MediaMeta.timebase(m: MediaMeta) -> timeline.Timebase {
+    let n = std.num.max<u64>(m.fps_num.to_u64(), 1u64)
+    let d = std.num.max<u64>(m.fps_den.to_u64(), 1u64)
+    timeline.Timebase.new(n, d) catch {
+        _ => timeline.Timebase.from_fps(timeline.Fps(30u32))
+    }
+}
+
+pub fn frame_count(m: MediaMeta) -> u64 {
+    m.timebase().total_frames_for(m.duration_ns)
+}
+
+pub fn frame_index_at(m: MediaMeta, t_ns: u64) -> u64 {
+    let clamped = std.num.min<u64>(t_ns, m.duration_ns)
+    m.timebase().ns_to_frame(clamped)
+}
+
+pub fn step_frame_ns(m: MediaMeta, cur_ns: u64, delta: i64) -> u64 {
+    let tb = m.timebase()
+    let cur_f = tb.ns_to_frame(std.num.min<u64>(cur_ns, m.duration_ns))
+    let total = tb.total_frames_for(m.duration_ns)
+    let next_f: u64 = if delta >= 0i64 {
+        let add = delta.to_u64()
+        let hi = if total > 0u64 { total - 1u64 } else { 0u64 }
+        std.num.min<u64>(std.u64.saturating_add(cur_f, add), hi)
+    } else {
+        let sub = (-delta).to_u64()
+        std.u64.saturating_sub(cur_f, sub)
+    }
+    std.num.min<u64>(tb.frame_to_ns(next_f), m.duration_ns)
+}
+
+pub fn align_cut_ns(m: MediaMeta, raw_ns: u64) -> u64 {
+    let clamped = std.num.min<u64>(raw_ns, m.duration_ns)
+    if m.fps_den == 1u32 && m.fps_num > 0u32 {
+        let fps = timeline.Fps(m.fps_num)
+        let f = timeline.cut_frame(clamped, fps)
+        std.num.min<u64>(timeline.frame_to_ns(f, fps), m.duration_ns)
+    } else {
+        let tb = m.timebase()
+        let f = tb.ns_to_frame(clamped)
+        let fn_ns = tb.frame_to_ns(f)
+        let snapped = if fn_ns == clamped { fn_ns } else { tb.frame_to_ns(f + 1u64) }
+        std.num.min<u64>(snapped, m.duration_ns)
+    }
+}
+
+pub fn nearest_keyframe_before(keyframes: [u64], t_ns: u64) -> u64 {
+    let best: u64 = 0u64
+    for kf in keyframes {
+        if kf <= t_ns {
+            best = kf
+        }
+    }
+    best
+}
+
+pub fn nearest_keyframe_after(keyframes: [u64], t_ns: u64) -> u64 {
+    for kf in keyframes {
+        if kf > t_ns {
+            return kf
+        }
+    }
+    if keyframes.len() > 0u64 {
+        keyframes[keyframes.len() - 1u64]
+    } else {
+        t_ns
+    }
+}
+
+pub fn step_keyframe_ns(keyframes: [u64], cur_ns: u64, forward: bool, duration_ns: u64) -> u64 {
+    if keyframes.len() == 0u64 {
+        return std.num.min<u64>(cur_ns, duration_ns)
+    }
+    if forward {
+        for kf in keyframes {
+            if kf > cur_ns {
+                return std.num.min<u64>(kf, duration_ns)
+            }
+        }
+        duration_ns
+    } else {
+        let best: u64 = 0u64
+        for kf in keyframes {
+            if kf < cur_ns {
+                best = kf
+            }
+        }
+        best
+    }
+}
+
+pub struct CutPlan {
+    pub duration_ns: u64
+    pub segments: Vec<CutSegment>
+    priv undo_stack: Vec<Vec<CutSegment>>
+    priv redo_stack: Vec<Vec<CutSegment>>
+}
+
+pub fn CutPlan.new(duration_ns: u64) -> CutPlan {
+    let segs: Vec<CutSegment> = if duration_ns > 0u64 {
+        [CutSegment { start_ns: 0u64, end_ns: duration_ns, keep: true, origin: .Manual }]
+    } else {
+        []
+    }
+    CutPlan { duration_ns, segments: segs, undo_stack: [], redo_stack: [] }
+}
+
+priv fn CutPlan.push_undo(mut p: CutPlan) {
+    if p.undo_stack.len() >= MAX_UNDO_STEPS {
+        let trimmed: Vec<Vec<CutSegment>> = []
+        for i in 1..p.undo_stack.len() {
+            trimmed.push(p.undo_stack[i].clone())
+        }
+        p.undo_stack = trimmed
+    }
+    p.undo_stack.push(p.segments.clone())
+    p.redo_stack.clear()
+}
+
+pub fn CutPlan.can_undo(p: CutPlan) -> bool { p.undo_stack.len() > 0u64 }
+pub fn CutPlan.can_redo(p: CutPlan) -> bool { p.redo_stack.len() > 0u64 }
+
+pub fn CutPlan.undo(mut p: CutPlan) -> bool {
+    if p.undo_stack.len() == 0u64 { return false }
+    let prev = p.undo_stack.pop() catch { _ => return false }
+    p.redo_stack.push(p.segments.clone())
+    p.segments = prev
+    true
+}
+
+pub fn CutPlan.redo(mut p: CutPlan) -> bool {
+    if p.redo_stack.len() == 0u64 { return false }
+    let next = p.redo_stack.pop() catch { _ => return false }
+    p.undo_stack.push(p.segments.clone())
+    p.segments = next
+    true
+}
+
+priv fn split_segments_at(segs: [CutSegment], t_ns: u64) -> (Vec<CutSegment>, bool) {
+    let out: Vec<CutSegment> = []
+    let did = false
+    for seg in segs {
+        if !did && t_ns > seg.start_ns && t_ns < seg.end_ns && (t_ns - seg.start_ns) >= MIN_SEGMENT_NS && (seg.end_ns - t_ns) >= MIN_SEGMENT_NS {
+            out.push(CutSegment { start_ns: seg.start_ns, end_ns: t_ns, keep: seg.keep, origin: seg.origin })
+            out.push(CutSegment { start_ns: t_ns, end_ns: seg.end_ns, keep: seg.keep, origin: seg.origin })
+            did = true
+        } else {
+            out.push(seg)
+        }
+    }
+    (out, did)
+}
+
+pub fn CutPlan.split_at(mut p: CutPlan, raw_ns: u64, m: MediaMeta) -> bool {
+    let t_ns = align_cut_ns(m, raw_ns)
+    let (next, did) = split_segments_at(p.segments.view_of(), t_ns)
+    if !did { return false }
+    p.push_undo()
+    p.segments = next
+    true
+}
+
+pub fn CutPlan.segment_index_at(p: CutPlan, t_ns: u64) -> Option<u64> {
+    for i in 0..p.segments.len() {
+        let s = p.segments[i]
+        if t_ns >= s.start_ns && t_ns < s.end_ns {
+            return .Some(i)
+        }
+    }
+    if p.segments.len() > 0u64 && t_ns >= p.duration_ns {
+        return .Some(p.segments.len() - 1u64)
+    }
+    .None
+}
+
+pub fn CutPlan.toggle_segment(mut p: CutPlan, idx: u64) -> bool {
+    if idx >= p.segments.len() { return false }
+    p.push_undo()
+    let s = p.segments[idx]
+    p.segments[idx] = CutSegment { start_ns: s.start_ns, end_ns: s.end_ns, keep: !s.keep, origin: s.origin }
+    true
+}
+
+pub fn CutPlan.set_segment_keep(mut p: CutPlan, idx: u64, keep: bool) -> bool {
+    if idx >= p.segments.len() { return false }
+    if p.segments[idx].keep == keep { return false }
+    p.push_undo()
+    let s = p.segments[idx]
+    p.segments[idx] = CutSegment { start_ns: s.start_ns, end_ns: s.end_ns, keep, origin: s.origin }
+    true
+}
+
+pub fn CutPlan.delete_boundary(mut p: CutPlan, boundary_idx: u64) -> bool {
+    if boundary_idx == 0u64 || boundary_idx >= p.segments.len() { return false }
+    p.push_undo()
+    let left = p.segments[boundary_idx - 1u64]
+    let right = p.segments[boundary_idx]
+    let next: Vec<CutSegment> = []
+    for i in 0..p.segments.len() {
+        if i == boundary_idx - 1u64 {
+            next.push(CutSegment { start_ns: left.start_ns, end_ns: right.end_ns, keep: left.keep, origin: left.origin })
+        } else if i != boundary_idx {
+            next.push(p.segments[i])
+        }
+    }
+    p.segments = next
+    true
+}
+
+pub fn CutPlan.set_in_point(mut p: CutPlan, raw_ns: u64, m: MediaMeta) -> bool {
+    let t_ns = align_cut_ns(m, raw_ns)
+    if t_ns == 0u64 || t_ns >= p.duration_ns { return false }
+    let (split, _) = split_segments_at(p.segments.view_of(), t_ns)
+    p.push_undo()
+    for i in 0..split.len() {
+        let s = split[i]
+        if s.end_ns <= t_ns {
+            split[i] = CutSegment { start_ns: s.start_ns, end_ns: s.end_ns, keep: false, origin: .Manual }
+        }
+    }
+    p.segments = split
+    true
+}
+
+pub fn CutPlan.set_out_point(mut p: CutPlan, raw_ns: u64, m: MediaMeta) -> bool {
+    let t_ns = align_cut_ns(m, raw_ns)
+    if t_ns == 0u64 || t_ns >= p.duration_ns { return false }
+    let (split, _) = split_segments_at(p.segments.view_of(), t_ns)
+    p.push_undo()
+    for i in 0..split.len() {
+        let s = split[i]
+        if s.start_ns >= t_ns {
+            split[i] = CutSegment { start_ns: s.start_ns, end_ns: s.end_ns, keep: false, origin: .Manual }
+        }
+    }
+    p.segments = split
+    true
+}
+
+pub fn CutPlan.apply_silence_proposals(mut p: CutPlan, silences: [BcRangeNs], m: MediaMeta) -> u64 {
+    if silences.len() == 0u64 { return 0u64 }
+    let working = p.segments.clone()
+    let applied: u64 = 0u64
+    for r in silences {
+        let a = align_cut_ns(m, r.start_ns)
+        let b = align_cut_ns(m, r.end_ns)
+        if b <= a || (b - a) < MIN_SEGMENT_NS { continue }
+        let (s1, _) = split_segments_at(working.view_of(), a)
+        let (s2, _) = split_segments_at(s1.view_of(), b)
+        let marked = false
+        for i in 0..s2.len() {
+            let seg = s2[i]
+            if seg.start_ns >= a && seg.end_ns <= b && seg.keep {
+                s2[i] = CutSegment { start_ns: seg.start_ns, end_ns: seg.end_ns, keep: false, origin: .SilencePause }
+                marked = true
+            }
+        }
+        if marked {
+            working = s2
+            applied += 1u64
+        }
+    }
+    if applied > 0u64 {
+        p.push_undo()
+        p.segments = working
+    }
+    applied
+}
+
+pub fn CutPlan.proposed_cut_indices(p: CutPlan) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..p.segments.len() {
+        if !p.segments[i].keep {
+            out.push(i)
+        }
+    }
+    out
+}
+
+pub fn CutPlan.proposed_cut_count(p: CutPlan) -> u64 {
+    let n: u64 = 0u64
+    for s in p.segments {
+        if !s.keep { n += 1u64 }
+    }
+    n
+}
+
+pub fn CutPlan.kept_duration_ns(p: CutPlan) -> u64 {
+    let total: u64 = 0u64
+    for s in p.segments {
+        if s.keep && s.end_ns > s.start_ns {
+            total += (s.end_ns - s.start_ns)
+        }
+    }
+    total
+}
+
+/// Resolves kept segments for Precise Export: strictly exact Cut Boundaries, zero keyframe snap.
+pub fn CutPlan.resolve_precise(p: CutPlan) -> Vec<ResolvedRange> {
+    let out: Vec<ResolvedRange> = []
+    for s in p.segments {
+        if s.keep && s.end_ns > s.start_ns {
+            out.push(ResolvedRange {
+                start_ns: s.start_ns,
+                end_ns: s.end_ns,
+                req_start_ns: s.start_ns,
+                req_end_ns: s.end_ns,
+                snap_delta_start_ns: 0u64,
+            })
+        }
+    }
+    out
+}
+
+/// Resolves kept segments for Fast Copy: snaps start backward to nearest prior IDR keyframe,
+/// explicitly merges overlapping spans caused by backward snapping, and reports collapsed cuts
+/// and restored duration so deleted footage is never silently duplicated or hidden.
+pub fn CutPlan.resolve_fast_copy(p: CutPlan, keyframes: [u64]) -> FastCopyPlan {
+    let out: Vec<ResolvedRange> = []
+    let max_delta: u64 = 0u64
+    let collapsed: u64 = 0u64
+    let restored: u64 = 0u64
+
+    for s in p.segments {
+        if !s.keep || s.end_ns <= s.start_ns { continue }
+        let snapped = nearest_keyframe_before(keyframes, s.start_ns)
+        let delta = std.u64.saturating_sub(s.start_ns, snapped)
+        if delta > max_delta { max_delta = delta }
+
+        if out.len() > 0u64 {
+            let last_ix = out.len() - 1u64
+            let prev = out[last_ix]
+            if snapped <= prev.end_ns {
+                // Backward snap reached back into the previous kept range — merge instead of duplicating frames!
+                collapsed += 1u64
+                restored += std.u64.saturating_sub(s.start_ns, prev.end_ns)
+                out[last_ix] = ResolvedRange {
+                    start_ns: prev.start_ns,
+                    end_ns: std.num.max<u64>(prev.end_ns, s.end_ns),
+                    req_start_ns: prev.req_start_ns,
+                    req_end_ns: std.num.max<u64>(prev.req_end_ns, s.end_ns),
+                    snap_delta_start_ns: std.num.max<u64>(prev.snap_delta_start_ns, delta),
+                }
+                continue
+            }
+        }
+        out.push(ResolvedRange {
+            start_ns: snapped,
+            end_ns: s.end_ns,
+            req_start_ns: s.start_ns,
+            req_end_ns: s.end_ns,
+            snap_delta_start_ns: delta,
+        })
+    }
+
+    let kept: u64 = 0u64
+    for r in out {
+        kept += std.u64.saturating_sub(r.end_ns, r.start_ns)
+    }
+    FastCopyPlan {
+        ranges: out,
+        max_snap_delta_ns: max_delta,
+        cuts_collapsed: collapsed,
+        total_restored_ns: restored,
+        kept_duration_ns: kept,
+    }
+}
+
+pub fn to_bc_ranges(ranges: [ResolvedRange]) -> Vec<BcRangeNs> {
+    let out: Vec<BcRangeNs> = []
+    for r in ranges {
+        out.push(BcRangeNs { start_ns: r.start_ns, end_ns: r.end_ns })
+    }
+    out
+}
+
+pub fn cut_page_count(total_cuts: u64) -> u64 {
+    if total_cuts == 0u64 { return 1u64 }
+    (total_cuts + MAX_PREVIEW_TILES - 1u64) / MAX_PREVIEW_TILES
+}
+
+/// Maps a 1.0 s (24 fps) splice-jump preview phase for proposed cut `cut_idx` using
+/// `pkg/timeline`'s `ShotWindow` and `EditClock`, reflecting the active Export Mode boundary.
+pub fn splice_preview_sample(
+    p: CutPlan,
+    cut_idx: u64,
+    phase_ms: u64,
+    mode: ExportMode,
+    m: MediaMeta,
+) -> SpliceSample {
+    let indices = p.proposed_cut_indices()
+    if cut_idx >= indices.len() {
+        return SpliceSample {
+            valid: false, source_ns: 0u64, in_post_cut: false, splice_flash: false,
+            snap_delta_ns: 0u64, frame_idx: 0u64, cut_start_ns: 0u64, cut_end_ns: 0u64,
+            segment_idx: 0u64,
+        }
+    }
+    let seg_ix = indices[cut_idx]
+    let seg = p.segments[seg_ix]
+    let dur = m.duration_ns
+    let wrapped_ms = phase_ms % SPLICE_WINDOW_MS
+    let frame_idx = (wrapped_ms * SPLICE_FRAMES) / SPLICE_WINDOW_MS
+    let pre_start = std.u64.saturating_sub(seg.start_ns, SPLICE_HALF_NS)
+
+    // Determine effective post-cut resume point for the active export mode.
+    let post_resume_req = seg.end_ns
+    let post_resume_eff = if mode is .FastCopy {
+        nearest_keyframe_before(m.keyframes_ns.view_of(), post_resume_req)
+    } else {
+        post_resume_req
+    }
+    let snap_delta = std.u64.saturating_sub(post_resume_req, post_resume_eff)
+
+    // Clamp with pkg/timeline ShotWindow so pre-cut stays inside pre-cut shot.
+    let cuts: [u64; 2] = [seg.start_ns, post_resume_eff]
+    let pre_shot = timeline.ShotWindow.at(cuts, pre_start)
+    let fps = timeline.Fps(std.num.max<u32>(m.fps_num / std.num.max<u32>(m.fps_den, 1u32), 1u32))
+
+    if wrapped_ms < 500u64 {
+        let off_ns = wrapped_ms * 1000000u64
+        let raw_ns = std.num.min<u64>(std.u64.saturating_add(pre_start, off_ns), dur)
+        let clamped_ns = pre_shot.pose_ns(raw_ns, fps)
+        SpliceSample {
+            valid: true,
+            source_ns: std.num.min<u64>(clamped_ns, dur),
+            in_post_cut: false,
+            splice_flash: wrapped_ms >= (500u64 - SPLICE_FLASH_MS / 2u64),
+            snap_delta_ns: snap_delta,
+            frame_idx,
+            cut_start_ns: seg.start_ns,
+            cut_end_ns: seg.end_ns,
+            segment_idx: seg_ix,
+        }
+    } else {
+        let off_ns = (wrapped_ms - 500u64) * 1000000u64
+        let raw_ns = std.num.min<u64>(std.u64.saturating_add(post_resume_eff, off_ns), dur)
+        SpliceSample {
+            valid: true,
+            source_ns: raw_ns,
+            in_post_cut: true,
+            splice_flash: (wrapped_ms - 500u64) <= SPLICE_FLASH_MS,
+            snap_delta_ns: snap_delta,
+            frame_idx,
+            cut_start_ns: seg.start_ns,
+            cut_end_ns: seg.end_ns,
+            segment_idx: seg_ix,
+        }
+    }
+}
+
+pub fn validate_export_target(src_path: str, dst_path: str) -> Result<str, str> {
+    if dst_path.is_empty() {
+        return .Err("output path is empty")
+    }
+    if dst_path.contains("\0") {
+        return .Err("output path contains NUL byte")
+    }
+    if container_for_path(dst_path) == CONTAINER_UNKNOWN {
+        return .Err("output extension must be .mp4, .mov, or .m4v")
+    }
+    let norm_src = std.path.normalize(src_path)
+    let norm_dst = std.path.normalize(dst_path)
+    if norm_src == norm_dst {
+        return .Err("output path matches source media file")
+    }
+    .Ok(dst_path.clone())
+}
+
+pub fn format_timecode_ms(total_ms: u64) -> str {
+    let mins = total_ms / 60000u64
+    let secs = (total_ms % 60000u64) / 1000u64
+    let ms = total_ms % 1000u64
+    let m_pad = if mins < 10u64 { "0" } else { "" }
+    let s_pad = if secs < 10u64 { "0" } else { "" }
+    let ms_pad = if ms < 10u64 { "00" } else if ms < 100u64 { "0" } else { "" }
+    "${m_pad}${mins}:${s_pad}${secs}.${ms_pad}${ms}"
+}
+
+pub fn format_timecode_ns(ns: u64) -> str {
+    format_timecode_ms(ns / 1000000u64)
+}
+
+pub fn format_bytes_mb(bytes: u64) -> str {
+    let tenths = (bytes * 10u64) / (1024u64 * 1024u64)
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac} MB"
+}

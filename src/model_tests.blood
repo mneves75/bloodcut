@@ -1,0 +1,160 @@
+namespace bloodcut.model_tests
+
+priv fn sample_meta() -> bloodcut.MediaMeta {
+    bloodcut.MediaMeta {
+        path: "/tmp/demo_1080p.mp4",
+        duration_ns: 12000000000u64,
+        file_size_bytes: 9903811u64,
+        width: 1920u32,
+        height: 1080u32,
+        codec: 1u32,
+        container: 1u32,
+        fps_num: 30u32,
+        fps_den: 1u32,
+        has_audio: true,
+        audio_track_count: 1u32,
+        audio_sample_rate: 48000u32,
+        audio_channels: 2u32,
+        is_hdr: false,
+        first_pts_ns: 0u64,
+        keyframes_ns: [0u64, 2000000000u64, 4000000000u64, 6000000000u64, 8000000000u64, 10000000000u64],
+    }
+}
+
+test "initial plan has one full kept segment using timeline frame math" {
+    let m = sample_meta()
+    let p = bloodcut.CutPlan.new(m.duration_ns)
+    assert p.segments.len() == 1u64
+    assert p.segments[0].start_ns == 0u64
+    assert p.segments[0].end_ns == 12000000000u64
+    assert p.segments[0].keep
+    assert bloodcut.frame_count(m) == 360u64
+    assert bloodcut.step_frame_ns(m, 0u64, 1i64) == 33333333u64
+    assert bloodcut.nearest_keyframe_after(m.keyframes_ns.view_of(), 2000000000u64) == 4000000000u64
+    assert bloodcut.nearest_keyframe_before(m.keyframes_ns.view_of(), 3500000000u64) == 2000000000u64
+}
+
+test "split, toggle, delete boundary, set in/out, and undo/redo" {
+    let m = sample_meta()
+    let p = bloodcut.CutPlan.new(m.duration_ns)
+    assert p.split_at(3000000000u64, m)
+    assert p.segments.len() == 2u64
+    assert p.split_at(6000000000u64, m)
+    assert p.segments.len() == 3u64
+    assert p.toggle_segment(1u64)
+    assert !p.segments[1].keep
+    assert p.proposed_cut_count() == 1u64
+    assert p.undo()
+    assert p.segments[1].keep
+    assert p.redo()
+    assert !p.segments[1].keep
+    assert p.delete_boundary(1u64)
+    assert p.segments.len() == 2u64
+    assert p.set_in_point(1000000000u64, m)
+    assert p.set_out_point(10000000000u64, m)
+    assert !p.segments[0].keep
+    assert !p.segments[p.segments.len() - 1u64].keep
+}
+
+test "apply silence proposals splits and marks pauses as SilencePause cuts" {
+    let m = sample_meta()
+    let p = bloodcut.CutPlan.new(m.duration_ns)
+    let pauses: Vec<bloodcut.BcRangeNs> = [
+        bloodcut.BcRangeNs { start_ns: 2500000000u64, end_ns: 4500000000u64 },
+        bloodcut.BcRangeNs { start_ns: 7500000000u64, end_ns: 9000000000u64 },
+    ]
+    let added = p.apply_silence_proposals(pauses.view_of(), m)
+    assert added == 2u64
+    assert p.proposed_cut_count() == 2u64
+    assert p.segments.len() == 5u64
+    assert !p.segments[1].keep && p.segments[1].origin is .SilencePause
+    assert !p.segments[3].keep && p.segments[3].origin is .SilencePause
+}
+
+test "fast copy snaps backward and collapses overlapping cut, disclosing restored footage" {
+    let m = sample_meta()
+    let p = bloodcut.CutPlan.new(m.duration_ns)
+    // Cut 2500..3500 inside one GOP (keyframes at 2000 and 4000): backward snap pulls 3500 -> 2000,
+    // overlapping [0, 2500) so Fast Copy MUST merge and disclose 1 collapsed cut + 1000ms restored!
+    assert p.split_at(2500000000u64, m)
+    assert p.split_at(3500000000u64, m)
+    assert p.toggle_segment(1u64)
+
+    let fp = p.resolve_fast_copy(m.keyframes_ns.view_of())
+    assert fp.ranges.len() == 1u64
+    assert fp.ranges[0].start_ns == 0u64
+    assert fp.ranges[0].end_ns == 12000000000u64
+    assert fp.cuts_collapsed == 1u64
+    assert fp.total_restored_ns == 1000000000u64
+    assert fp.max_snap_delta_ns == 1500000000u64
+
+    // Precise Export NEVER snaps to keyframes!
+    let pp = p.resolve_precise()
+    assert pp.len() == 2u64
+    assert pp[0].start_ns == 0u64
+    assert pp[0].end_ns == 2500000000u64
+    assert pp[1].start_ns == 3500000000u64
+    assert pp[1].end_ns == 12000000000u64
+}
+
+test "fast copy multi-segment non-overlapping cut reports exact snap delta without collapse" {
+    let m = sample_meta()
+    let p = bloodcut.CutPlan.new(m.duration_ns)
+    assert p.split_at(2500000000u64, m)
+    assert p.split_at(4500000000u64, m)
+    assert p.toggle_segment(1u64)
+
+    let fp = p.resolve_fast_copy(m.keyframes_ns.view_of())
+    assert fp.ranges.len() == 2u64
+    assert fp.ranges[0].start_ns == 0u64
+    assert fp.ranges[0].end_ns == 2500000000u64
+    assert fp.ranges[1].start_ns == 4000000000u64
+    assert fp.ranges[1].end_ns == 12000000000u64
+    assert fp.ranges[1].snap_delta_start_ns == 500000000u64
+    assert fp.cuts_collapsed == 0u64
+    assert fp.max_snap_delta_ns == 500000000u64
+}
+
+test "24fps splice preview maps 1s jump window and reflects active export mode" {
+    let m = sample_meta()
+    let p = bloodcut.CutPlan.new(m.duration_ns)
+    assert p.split_at(2500000000u64, m)
+    assert p.split_at(4500000000u64, m)
+    assert p.toggle_segment(1u64)
+
+    let s_pre = bloodcut.splice_preview_sample(p, 0u64, 200u64, .PreciseExport, m)
+    assert s_pre.valid
+    assert s_pre.source_ns == 2200000000u64
+    assert !s_pre.in_post_cut
+    assert !s_pre.splice_flash
+
+    let s_flash = bloodcut.splice_preview_sample(p, 0u64, 510u64, .PreciseExport, m)
+    assert s_flash.valid
+    assert s_flash.in_post_cut
+    assert s_flash.splice_flash
+    assert s_flash.source_ns == 4510000000u64
+
+    // In Fast Copy mode, post-cut jumps to snapped keyframe 4000ms instead of 4500ms!
+    let s_fast = bloodcut.splice_preview_sample(p, 0u64, 510u64, .FastCopy, m)
+    assert s_fast.valid
+    assert s_fast.in_post_cut
+    assert s_fast.source_ns == 4010000000u64
+    assert s_fast.snap_delta_ns == 500000000u64
+}
+
+test "export target validation refuses empty, bad ext, and same source path" {
+    assert bloodcut.validate_export_target("/a/in.mp4", "") is .Err(_)
+    assert bloodcut.validate_export_target("/a/in.mp4", "/a/out.mkv") is .Err(_)
+    assert bloodcut.validate_export_target("/a/in.mp4", "/a/in.mp4") is .Err(_)
+    assert bloodcut.validate_export_target("/a/in.mp4", "/a/out.mp4") is .Ok(_)
+    assert bloodcut.validate_export_target("/a/in.mp4", "/a/out.MOV") is .Ok(_)
+}
+
+test "timecode formatting and cut paging over 25 proposed cuts" {
+    assert bloodcut.format_timecode_ms(65432u64) == "01:05.432"
+    assert bloodcut.format_timecode_ms(0u64) == "00:00.000"
+    assert bloodcut.cut_page_count(0u64) == 1u64
+    assert bloodcut.cut_page_count(12u64) == 1u64
+    assert bloodcut.cut_page_count(13u64) == 2u64
+    assert bloodcut.cut_page_count(25u64) == 3u64
+}
