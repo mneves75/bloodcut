@@ -78,6 +78,29 @@ test "headless studio UI switches modes, splits, toggles cuts, pages >12 cuts, a
     w.input_with(mut s, .Activate { id: next_id }, bloodcut.draw_studio, bloodcut.update_studio)
     assert s.cut_page == 1u64
 
+    s.fit_deck(860.0, 620.0)
+    assert s.page_size == 4u64 && s.cut_page == 3u64
+    s.fit_deck(1440.0, 980.0)
+    assert s.page_size == 12u64 && s.cut_page == 1u64
+
+    // A running job keeps its source through cancellation, even for keyboard input.
+    s.export_phase = .Running
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bloodcut.draw_studio)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 111u32 }, mods: ui.Mods { cmd: true } }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert !s.want_open_dialog
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.export_phase is .Cancelling
+    assert s.want_cancel_export
+    s.want_cancel_export = false
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert !s.want_cancel_export
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 118u32 }, mods: ui.Mods { cmd: true } }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert !s.want_paste_path
+    s.export_phase = .Idle
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 118u32 }, mods: ui.Mods { cmd: true } }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.want_paste_path
+
     // Error banner displays and dismisses cleanly.
     s.error_msg = "corrupt container"
     w.invalidate()

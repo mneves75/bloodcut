@@ -82,6 +82,7 @@ for split in [1, 700, 1999]:
     dest = Path(out) / f"split-{split}.mp4"
     receipt = subprocess.check_output([app, "--export-fast", source, dest, f"0-{split},{split}-2000"], text=True)
     assert "max_snap_ms=0 cuts_collapsed=0 restored_ms=0" in receipt, receipt
+    assert "extra_audio_dropped=0" in receipt, receipt
 print("verified malformed ranges, source aliases and continuous splits")
 
 probe_h264 = subprocess.check_output([app, "--probe", f"{fix}/sample_1080p_h264.mp4"], text=True)
