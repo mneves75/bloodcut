@@ -13,3 +13,5 @@ Canonical domain vocabulary for BloodCut. Keep this file free of implementation 
 - **Fast Copy:** Keyframe-aligned lossless bitstream passthrough export. Starts snap backward to the nearest prior IDR keyframe (with the exact delta reported to the user). Fast Copy never silently re-encodes.
 - **Precise Export:** Frame-accurate export that re-encodes through VideoToolbox to honor exact Cut Boundaries without snapping to keyframes.
 - **Export Receipt:** Verified post-export record capturing output path, Export Mode, elapsed wall-clock milliseconds, output byte size, source byte size, and output duration.
+- **Maximum snap:** Largest backward shift of a requested kept start before overlapping output ranges are merged.
+- **Restored duration:** Duration added to the union of requested footage by backward snapping, counting each instant once.

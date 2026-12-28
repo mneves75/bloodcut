@@ -20,11 +20,13 @@ export PATH="$HOME/.blood/bin:$PATH"
 ./scripts/bench.sh              # rebuild, measure and validate six exports
 ```
 
-The verification scripts generate synthetic media in the ignored `.scratch/` directory. For a focused run use `./scripts/fixtures.sh && blood test`. Bare `blood lint` currently reports seven upstream `std.Unsafe` refusals in unused objc class builders. Keep recording lint separately.
+The verification scripts generate synthetic media in the ignored `.scratch/` directory. The benchmark moves its output directory to Trash on exit. Use `./scripts/bench.sh --keep` to inspect the videos and screenshots. For a focused run use `./scripts/fixtures.sh && blood test`. Bare `blood lint` currently reports seven upstream `std.Unsafe` refusals in unused objc class builders. Keep recording lint separately.
 
 ## Command line
 
 Ranges are ordered, non-overlapping intervals in whole milliseconds. Each start is inclusive and each end is exclusive. Ends past the source duration are clipped. Any malformed range rejects the request before export. Existing targets require explicit overwrite consent.
+
+For `0-2500,3500-4600` with a keyframe at 2000 ms, the second start moves back 1500 ms. The first 500 ms already belong to the previous range. The union therefore restores only 1000 ms. The receipt shows the largest start adjustment and the net extra footage separately.
 
 ```sh
 out/BloodCut.app/Contents/MacOS/BloodCut [video.mp4]
@@ -40,16 +42,16 @@ Median of three launches per revision on an Apple M4, macOS 27.3.1, 2× Retina. 
 
 | Measurement | 0.1.0 | 0.2.0 candidate |
 |---|---:|---:|
-| Open and index | 25 ms | 37 ms |
-| Prepare 12 thumbnails | 864 ms | 429 ms |
-| Prepare 9 × 24 preview positions | 11,492 ms | 1,448 ms |
+| Open and index | 25 ms | 36 ms |
+| Prepare 12 thumbnails | 864 ms | 428 ms |
+| Prepare 9 × 24 preview positions | 11,492 ms | 1,383 ms |
 | Scrub p95 | 91 ms | 92 ms |
-| Upload and present 48 iterations | 402 ms | 421 ms |
+| Upload and present 48 iterations | 402 ms | 410 ms |
 | Resident memory after playback | 123 MiB | 102 MiB |
-| Maximum resident set | 139,919,360 B | 143,196,160 B |
-| Peak physical footprint | 193,299,464 B | 182,125,552 B |
+| Maximum resident set | 139,919,360 B | 145,965,056 B |
+| Peak physical footprint | 193,299,464 B | 182,191,088 B |
 
-The 7.94× gain applies to preparing this preview page. The benchmark waits for a complete batch. The live window polls for available frames and uploads them on the UI thread. The 48-iteration loop measures throughput without a 24 fps clock. Peak resident memory increased despite a smaller steady sample. Three runs do not establish differences across machines or media.
+The 8.31× gain applies to preparing this preview page. The benchmark waits for a complete batch. The live window polls for available frames and uploads them on the UI thread. The 48-iteration loop measures throughput without a 24 fps clock. Peak resident memory increased despite a smaller steady sample. Three runs do not establish differences across machines or media.
 
 To repeat after running the benchmark, use the same fixture and display settings for both revisions.
 
@@ -65,7 +67,7 @@ All six exports decoded. For the H.264 range 700–3300 ms, Fast Copy restored 7
 ## How it works
 
 - [Timeline model](src/model.blood) resolves kept intervals and backward snaps. Adjacent retained segments share a range. Overlap restoration is counted once.
-- [Native bridge](native/avf_bridge.m) batches sorted unique times through AVFoundation. Each page owns its generator and cached pixels. Small LZ4 payloads save space when they beat raw pixels. A failed HEVC preview seek can retry once with 150 ms tolerance. This tolerance applies only to previews.
+- [Native bridge](native/avf_bridge.m) batches sorted unique times through AVFoundation. Each page owns its generator and cached pixels. Small LZ4 payloads save space when they beat raw pixels. Cut previews allow approximately 21 ms of seek tolerance. A failed decode can retry once with 150 ms tolerance, so a tile near a cut can show a neighboring frame. This tolerance applies only to previews. Dismiss a failed page and start Preview All again to retry.
 - [Controller](src/main.blood) uses the same export worker for the UI and CLI. [Studio state](src/ui_state.blood) and the [view](src/ui_view.blood) handle input, page capacity and fixed-size controls. The [model and counterexamples](docs/model/README.md) describe job ownership and limits of verification.
 
 ## Distribution

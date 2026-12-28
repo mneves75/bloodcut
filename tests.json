@@ -36,26 +36,26 @@
   },
   "candidate": {
     "version": "0.2.0",
-    "measurement": "Preview code at 047a75f, measured before version metadata and packaging changes. Suite includes expanded UI checks.",
+    "measurement": "3424562b36113507e73e0782b2cced77a70169d0",
     "tests": {
       "executed": 14,
       "passed": 14,
       "skipped": 0,
-      "seconds": 5.78,
-      "maxRssBytes": 754548736
+      "seconds": 5.57,
+      "maxRssBytes": 959938560
     },
     "runs": {
-      "open_ms": [23, 38, 37],
-      "thumb12_ms": [430, 428, 429],
-      "ring24_decode_ms": [1417, 1448, 1478],
-      "scrub_p50_ms": [69, 70, 72],
-      "scrub_p95_ms": [92, 93, 92],
-      "scrub_mean_ms": [64, 63, 64],
-      "scrub_max_ms": [92, 99, 97],
-      "preview_ms": [413, 424, 421],
-      "rss_mb": [104, 102, 101],
-      "peakRssBytes": [141869056, 145899520, 143196160],
-      "peakFootprintBytes": [183108616, 182125552, 181404656]
+      "open_ms": [41, 34, 36],
+      "thumb12_ms": [428, 431, 425],
+      "ring24_decode_ms": [1383, 1391, 1372],
+      "scrub_p50_ms": [73, 71, 65],
+      "scrub_p95_ms": [91, 92, 93],
+      "scrub_mean_ms": [64, 63, 61],
+      "scrub_max_ms": [91, 94, 94],
+      "preview_ms": [421, 410, 410],
+      "rss_mb": [101, 102, 104],
+      "peakRssBytes": [146112512, 145965056, 144293888],
+      "peakFootprintBytes": [182158320, 182191088, 182240240]
     }
   },
   "exports": [
@@ -71,7 +71,7 @@
       "file": "h264_precise_mid.mp4",
       "durationSeconds": 2.6,
       "videoPackets": 78,
-      "elapsedMs": 531,
+      "elapsedMs": 539,
       "bytes": 2748118,
       "matchedVideoPackets": null
     },
@@ -79,7 +79,7 @@
       "file": "h264_fast_multi.mp4",
       "durationSeconds": 10.5,
       "videoPackets": 376,
-      "elapsedMs": 20,
+      "elapsedMs": 19,
       "bytes": 8646582,
       "matchedVideoPackets": null
     },
@@ -87,15 +87,15 @@
       "file": "h264_precise_multi.mp4",
       "durationSeconds": 10.0,
       "videoPackets": 300,
-      "elapsedMs": 1436,
-      "bytes": 10468646,
+      "elapsedMs": 1437,
+      "bytes": 10468622,
       "matchedVideoPackets": null
     },
     {
       "file": "hevc_fast_multi.mov",
       "durationSeconds": 9.0,
       "videoPackets": 270,
-      "elapsedMs": 18,
+      "elapsedMs": 19,
       "bytes": 9241521,
       "matchedVideoPackets": 270
     },
@@ -103,7 +103,7 @@
       "file": "hevc_precise_mid.mov",
       "durationSeconds": 2.6,
       "videoPackets": 78,
-      "elapsedMs": 1515,
+      "elapsedMs": 1512,
       "bytes": 4165219,
       "matchedVideoPackets": null
     }
@@ -135,7 +135,14 @@
     "interaction": "headless event tests passed, locked desktop refused clicks",
     "wire": "no Internet sockets at one live sample, no transferred byte baseline",
     "ci": "no workflow",
-    "production": "blocked pending Developer ID signing and notarization"
+    "production": "blocked pending Developer ID signing and notarization",
+    "previewFailureRecovery": "Failed at src/ui_tests.blood:114 before correction. The same headless case passed after dismissal and restart.",
+    "collapsedSnap": "0-2500,3500-4600 reports the 3500 to 2000 snap, 1500 ms maximum and 1000 ms net restoration.",
+    "productionLines": {
+      "baseline": 5222,
+      "candidate": 4925,
+      "scope": "src/*.blood excluding *_tests.blood plus native/avf_bridge.{h,m}"
+    }
   },
   "trials": [
     {
@@ -192,5 +199,29 @@
       "verdict": "reverted",
       "note": "no signal"
     }
-  ]
+  ],
+  "beforeReview": {
+    "version": "0.2.0",
+    "measurement": "Preview code at 047a75f, measured before version metadata and packaging changes. Suite includes expanded UI checks.",
+    "tests": {
+      "executed": 14,
+      "passed": 14,
+      "skipped": 0,
+      "seconds": 5.78,
+      "maxRssBytes": 754548736
+    },
+    "runs": {
+      "open_ms": [23, 38, 37],
+      "thumb12_ms": [430, 428, 429],
+      "ring24_decode_ms": [1417, 1448, 1478],
+      "scrub_p50_ms": [69, 70, 72],
+      "scrub_p95_ms": [92, 93, 92],
+      "scrub_mean_ms": [64, 63, 64],
+      "scrub_max_ms": [92, 99, 97],
+      "preview_ms": [413, 424, 421],
+      "rss_mb": [104, 102, 101],
+      "peakRssBytes": [141869056, 145899520, 143196160],
+      "peakFootprintBytes": [183108616, 182125552, 181404656]
+    }
+  }
 }
