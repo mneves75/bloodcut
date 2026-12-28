@@ -382,7 +382,8 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                         }
                         if s.mode is .FastCopy && sample.collapsed_in_fast_copy {
                             let c_st = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(10.0) })
-                            v.text("cd_${local_ix}", "Collapsed · -${sample.snap_delta_ns / 1000000u64}ms", c_st)
+                            let label = if seg.start_ns == 0u64 { "Restored" } else { "Collapsed" }
+                            v.text("cd_${local_ix}", "${label} · -${sample.snap_delta_ns / 1000000u64}ms", c_st)
                         } else if s.mode is .FastCopy && sample.snap_delta_ns > 0u64 {
                             let d_st = v.style(ui.Style { color: .Some(c_emerald()), font: mono_font(10.0) })
                             v.text("cd_${local_ix}", "Fast snap -${sample.snap_delta_ns / 1000000u64}ms", d_st)

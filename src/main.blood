@@ -658,7 +658,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                                 })
                                 state.export_phase = .Running
                                 state.receipt = .None
-                                state.error_msg = ""
+                                state.clear_error()
                                 state.export_permille = 0u32
                             }
                         }

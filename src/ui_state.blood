@@ -142,6 +142,15 @@ pub fn StudioState.is_preview_active(s: StudioState) -> bool {
     !s.preview_failed && (s.preview_all || s.hovered_cut is .Some(_)) && s.plan.proposed_cut_count() > 0u64
 }
 
+pub fn StudioState.clear_error(mut s: StudioState) {
+    s.error_msg = ""
+    if s.preview_failed {
+        s.preview_all = false
+        s.preview_failed = false
+        s.want_decode_page = true
+    }
+}
+
 pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
     let dur = m.duration_ns
     s.has_media = true
@@ -154,7 +163,7 @@ pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
     s.cut_page = 0u64
     s.splice_phase_ms = 0u64
     s.last_tick_ns = 0u64
-    s.error_msg = ""
+    s.clear_error()
     s.receipt = .None
     s.status_msg = "Ready"
     s.want_decode_main = true
@@ -276,14 +285,7 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
                 s.want_reveal_path = r.path.clone()
             }
         }
-        .DismissError => {
-            s.error_msg = ""
-            if s.preview_failed {
-                s.preview_all = false
-                s.preview_failed = false
-                s.want_decode_page = true
-            }
-        }
+        .DismissError => { s.clear_error() }
         .DismissReceipt => { s.receipt = .None }
         .TogglePlay => {
             if s.has_media { s.playing = !s.playing }
@@ -312,6 +314,7 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             }
         }
         .TogglePreviewAll => {
+            if s.preview_failed { s.clear_error() }
             s.preview_all = !s.preview_all && s.plan.proposed_cut_count() > 0u64
         }
         .SelectCut { cut_idx } => {

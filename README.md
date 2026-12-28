@@ -38,7 +38,7 @@ out/BloodCut.app/Contents/MacOS/BloodCut --benchmark <file> [--width W] [--heigh
 
 ## Measurements for 0.2.0
 
-Median of three launches per revision on an Apple M4, macOS 27.3.1, 2× Retina. Each run used the same ten-second 4K HEVC fixture with a two-second GOP, a 1280 × 800 window, nine proposed cuts, 20 seeks and 48 presentation iterations. See [raw runs, trials and export receipts](tests.json).
+Median of three launches per revision (ce0f510 and 3424562) on an Apple M4, macOS 27.3.1, 2× Retina. Each run used the same ten-second 4K HEVC fixture with a two-second GOP, a 1280 × 800 window, nine proposed cuts, 20 seeks and 48 presentation iterations. See [raw runs, trials and export receipts](tests.json).
 
 | Measurement | 0.1.0 | 0.2.0 candidate |
 |---|---:|---:|
@@ -51,7 +51,7 @@ Median of three launches per revision on an Apple M4, macOS 27.3.1, 2× Retina. 
 | Maximum resident set | 139,919,360 B | 145,965,056 B |
 | Peak physical footprint | 193,299,464 B | 182,191,088 B |
 
-The 8.31× gain applies to preparing this preview page. The benchmark waits for a complete batch. The live window polls for available frames and uploads them on the UI thread. The 48-iteration loop measures throughput without a 24 fps clock. Peak resident memory increased despite a smaller steady sample. Three runs do not establish differences across machines or media.
+The 8.31× gain applies to preparing this preview page. The benchmark waits for a complete batch. The live window polls for available frames and uploads them on the UI thread. The 48-iteration loop measures throughput without a 24 fps clock. Peak resident memory increased despite a smaller steady sample. Three runs do not establish differences across machines or media. A separate run after the final UI recovery adjustment took 1,413 ms for all 216 positions.
 
 To repeat after running the benchmark, use the same fixture and display settings for both revisions.
 

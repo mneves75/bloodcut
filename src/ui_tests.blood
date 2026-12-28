@@ -114,6 +114,13 @@ test "headless studio UI switches modes, splits, toggles cuts, pages >12 cuts, a
     assert !s.preview_failed && !s.preview_all
     w.input_with(mut s, .Activate { id: prev_all_id }, bloodcut.draw_studio, bloodcut.update_studio)
     assert s.is_preview_active()
+
+    // The export controller can replace a preview error before it is dismissed.
+    s.preview_all = false
+    s.preview_failed = true
+    s.want_decode_page = false
+    w.input_with(mut s, .Activate { id: prev_all_id }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.is_preview_active() && s.want_decode_page
 }
 
 test "shared hover hit-test matches 2-column compact and 3-column desktop deck layouts" {

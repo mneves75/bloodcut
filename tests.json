@@ -135,12 +135,20 @@
     "interaction": "headless event tests passed, locked desktop refused clicks",
     "wire": "no Internet sockets at one live sample, no transferred byte baseline",
     "ci": "no workflow",
+    "postReviewSmoke": {
+      "scope": "After the shared error reset and initial-cut label adjustment, scripts/verify.sh and build-app.sh passed. Single 4K launch with 216 slots and screenshot.",
+      "ringMs": 1413,
+      "thumbMs": 429,
+      "scrubP95Ms": 94,
+      "rssMiB": 102,
+      "explicitRetry": "reproduced at src/ui_tests.blood:123, corrected in the shared reset and rechecked in 14/14"
+    },
     "production": "blocked pending Developer ID signing and notarization",
     "previewFailureRecovery": "Failed at src/ui_tests.blood:114 before correction. The same headless case passed after dismissal and restart.",
     "collapsedSnap": "0-2500,3500-4600 reports the 3500 to 2000 snap, 1500 ms maximum and 1000 ms net restoration.",
     "productionLines": {
       "baseline": 5222,
-      "candidate": 4925,
+      "candidate": 4929,
       "scope": "src/*.blood excluding *_tests.blood plus native/avf_bridge.{h,m}"
     }
   },
