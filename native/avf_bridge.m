@@ -1068,6 +1068,8 @@ void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t cou
                             if (!bc_draw_frame(image, BC_PIXEL_BGRA8, data.mutableBytes, w, h)) data = nil;
                         }
                         if (retryImage) CGImageRelease(retryImage);
+                        // A shorter payload is LZ4. Incompressible frames stay raw.
+                        NSData *packed = [data compressedDataUsingAlgorithm:NSDataCompressionAlgorithmLZ4 error:NULL];
                         @synchronized (target) {
                             if (!data || (target.width && (w != target.width || h != target.height))) {
                                 if (!target.failed) fprintf(stderr, "preview failed: time %.6f result %ld image %zux%zu last %zux%zu error %ld\n", CMTimeGetSeconds(requested), (long)result, w, h, target.width, target.height, (long)error.code);
@@ -1075,7 +1077,8 @@ void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t cou
                             } else {
                                 target.width = w;
                                 target.height = h;
-                                target.frames[@(CMTimeConvertScale(requested, 60000, kCMTimeRoundingMethod_Default).value)] = data;
+                                target.frames[@(CMTimeConvertScale(requested, 60000, kCMTimeRoundingMethod_Default).value)] =
+                                    packed && packed.length < data.length ? packed : data;
                             }
                         }
                     }
@@ -1096,13 +1099,18 @@ int32_t bc_avf_preview_status(const void *ptr, int32_t wait) {
 int32_t bc_avf_preview_frame(const void *ptr, size_t index, uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h) {
     BCPreviewPage *page = (__bridge BCPreviewPage *)ptr;
     if (index >= page.ticks.count || !dst || !w || !h) return -1;
-    @synchronized (page) {
-        NSData *frame = page.frames[page.ticks[index]];
+    @autoreleasepool {
+        NSData *frame;
+        @synchronized (page) {
+            frame = page.frames[page.ticks[index]];
+            *w = (uint32_t)page.width;
+            *h = (uint32_t)page.height;
+        }
         if (!frame) return 0;
-        if (frame.length > cap) return -1;
+        const size_t size = (size_t)*w * *h * 4;
+        if (frame.length < size) frame = [frame decompressedDataUsingAlgorithm:NSDataCompressionAlgorithmLZ4 error:NULL];
+        if (frame.length != size || size > cap) return -1;
         memcpy(dst, frame.bytes, frame.length);
-        *w = (uint32_t)page.width;
-        *h = (uint32_t)page.height;
         return 1;
     }
 }
