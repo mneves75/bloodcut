@@ -511,10 +511,13 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<AppMsg>) {
         if !s.has_media {
             draw_empty_state(mut v)
         } else if compact {
-            let sw = std.num.max<f32>(vp.w - 24.0, 480.0)
-            draw_main_stage(s, mut v, sw)
-            let tile_w = std.num.max<f32>((sw - 62.0) / 4.0, 120.0)
-            draw_cut_deck(s, mut v, 4u64, tile_w)
+            let sw = std.num.min<f32>(430.0, (vp.w - 36.0) * 0.50)
+            let deck_avail = std.num.max<f32>(vp.w - sw - 58.0, 260.0)
+            let tile_w = std.num.max<f32>((deck_avail - 28.0) / 2.0, 120.0)
+            v.row("workspace", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                draw_main_stage(s, mut v, sw)
+                draw_cut_deck(s, mut v, 2u64, tile_w)
+            }
             draw_timeline(s, mut v, vp.w - 24.0)
         } else {
             let stage_w = std.num.min<f32>(620.0, (vp.w - 36.0) * 0.50)

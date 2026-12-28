@@ -383,7 +383,6 @@ priv fn run_bench(
 
     let thumb_ms = decode_thumbs(sess, mut sh, mut state)
     let scene = ui.Scene.open<AppMsg>(128, win_w, win_h)
-    let text = ui.OutlineText { advance: 7.5 }
 
     // 20 scrub seek+decode+upload+present cycles -> p50 / p95 / mean / max
     let scrub_us: Vec<u64> = []
@@ -393,7 +392,7 @@ priv fn run_bench(
         state.playhead_ns = (dur * ((i * 7u64) % 20u64)) / 20u64
         decode_main_frame(sess, mut sh, state)
         scene.invalidate()
-        let kind = scene.step_with(state, mut sh, text, draw_studio)
+        let kind = scene.step_host_with(state, mut sh, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
         }
@@ -419,7 +418,7 @@ priv fn run_bench(
         state.splice_phase_ms = ((fr * 1000u64) / SPLICE_FRAMES) % SPLICE_WINDOW_MS
         upload_cut_page_frames(mut sh, state, rings)
         scene.invalidate()
-        let kind = scene.step_with(state, mut sh, text, draw_studio)
+        let kind = scene.step_host_with(state, mut sh, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
         }
@@ -432,7 +431,7 @@ priv fn run_bench(
         state.splice_phase_ms = 510u64
         upload_cut_page_frames(mut sh, state, rings)
         scene.invalidate()
-        let kind = scene.step_with(state, mut sh, text, draw_studio)
+        let kind = scene.step_host_with(state, mut sh, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
         }
@@ -703,7 +702,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
             upload_cut_page_frames(mut sh, state, cut_rings)
         }
 
-        let kind = scene.step_with(state, mut sh, text, draw_studio)
+        let kind = scene.step_host_with(state, mut sh, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
         }

@@ -54,9 +54,9 @@ for f in "$OUT"/*.mp4 "$OUT"/*.mov; do
   ffmpeg -v error -i "$f" -f null - && echo "decode_ok=yes"
 done
 
-echo "--- Fast Copy bitstream packet check (first 3 video packet sizes/flags) ---"
+echo "--- Fast Copy bitstream packet check (first 0.2s video packets: pts_time,size,flags) ---"
 echo "SRC 4K:"
-ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,size,flags -of csv=p=0 "$FIX/sample_4k_hevc.mov" | head -n 4
+ffprobe -v error -read_intervals %+0.2 -select_streams v:0 -show_entries packet=pts_time,size,flags -of csv=p=0 "$FIX/sample_4k_hevc.mov"
 echo "FAST COPY 4K:"
-ffprobe -v error -select_streams v:0 -show_entries packet=pts_time,size,flags -of csv=p=0 "$OUT/hevc_fast_multi.mov" | head -n 4
+ffprobe -v error -read_intervals %+0.2 -select_streams v:0 -show_entries packet=pts_time,size,flags -of csv=p=0 "$OUT/hevc_fast_multi.mov"
 echo "ok: benchmark & verification complete"
