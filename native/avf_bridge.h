@@ -17,6 +17,7 @@ extern "C" {
 #define BC_ERR_CANCELLED -6
 #define BC_ERR_SAME_FILE -7
 #define BC_ERR_IO -8
+#define BC_ERR_EXISTS -9
 
 #define BC_CODEC_UNKNOWN 0u
 #define BC_CODEC_H264 1u
@@ -27,6 +28,9 @@ extern "C" {
 #define BC_CONTAINER_MOV 2u
 #define BC_CONTAINER_M4V 3u
 
+#define BC_PIXEL_BGRA8 0
+#define BC_PIXEL_RGBA8 1
+
 #define BC_MAX_KEYFRAMES 65536u
 #define BC_MAX_SILENCES 1024u
 #define BC_MAX_SEGMENTS 4096u
@@ -35,12 +39,19 @@ extern "C" {
 typedef struct BcMediaInfo {
     uint64_t duration_ns;
     uint64_t file_size_bytes;
+    uint64_t src_dev;
+    uint64_t src_ino;
+    uint64_t first_pts_ns;
     uint32_t width;
     uint32_t height;
     uint32_t codec;
     uint32_t container;
     uint32_t timescale;
     uint32_t has_audio;
+    uint32_t audio_track_count;
+    uint32_t audio_sample_rate;
+    uint32_t audio_channels;
+    uint32_t is_hdr;
     uint32_t fps_num;
     uint32_t fps_den;
     double nominal_fps;
@@ -63,6 +74,7 @@ int32_t bc_avf_probe_asset(
 
 int32_t bc_avf_scan_keyframes(
     const void *av_url_asset,
+    uint64_t duration_ns,
     uint64_t *out_ns,
     size_t max_count,
     size_t *out_count,
@@ -83,13 +95,14 @@ int32_t bc_avf_detect_silences(
     size_t *err_len
 );
 
-int32_t bc_avf_decode_frame_bgra(
+int32_t bc_avf_decode_frame(
     const void *av_img_gen,
     uint64_t time_ns,
     int32_t exact,
     uint32_t max_w,
     uint32_t max_h,
-    uint8_t *out_bgra,
+    int32_t pixel_order,
+    uint8_t *out_px,
     size_t out_cap,
     uint32_t *out_w,
     uint32_t *out_h,
@@ -125,20 +138,6 @@ int32_t bc_avf_session_error(
     size_t *err_len
 );
 
-// Lossless packet-level passthrough fallback for multi-segment compositions.
-int32_t bc_avf_export_fast_copy_packets(
-    const void *av_url_asset,
-    const BcRangeNs *ranges,
-    size_t range_count,
-    const uint8_t *tmp_path_bytes,
-    size_t tmp_path_len,
-    uint32_t container,
-    uint64_t cancel_token,
-    uint8_t *err_buf,
-    size_t err_cap,
-    size_t *err_len
-);
-
 // Frame-accurate VideoToolbox re-encode export.
 int32_t bc_avf_export_precise(
     const void *av_url_asset,
@@ -148,6 +147,8 @@ int32_t bc_avf_export_precise(
     size_t tmp_path_len,
     uint32_t container,
     uint32_t codec,
+    uint32_t audio_sample_rate,
+    uint32_t audio_channels,
     uint64_t cancel_token,
     uint8_t *err_buf,
     size_t err_cap,
@@ -157,24 +158,33 @@ int32_t bc_avf_export_precise(
 // Cooperative export progress/cancel handle (safe to share across threads by u64 token).
 uint64_t bc_avf_job_create(void);
 void bc_avf_job_cancel(uint64_t token);
+int32_t bc_avf_job_is_cancelled(uint64_t token);
 uint32_t bc_avf_job_progress_permille(uint64_t token);
 void bc_avf_job_destroy(uint64_t token);
 
-// Safe filesystem helpers (never follow symlinks on temp writes, inode check against source).
-int32_t bc_avf_same_file(
-    const uint8_t *a_bytes, size_t a_len,
-    const uint8_t *b_bytes, size_t b_len
+// Private sibling staging dir (mkdtemp 0700) + RENAME_EXCL publication + open-time identity check.
+int32_t bc_avf_create_stage_dir(
+    const uint8_t *dst_bytes, size_t dst_len,
+    uint8_t *out_dir, size_t out_cap, size_t *out_len
+);
+void bc_avf_cleanup_stage_dir(
+    const uint8_t *dir_bytes, size_t dir_len,
+    const uint8_t *file_bytes, size_t file_len
+);
+int32_t bc_avf_matches_identity(
+    const uint8_t *path_bytes, size_t path_len,
+    uint64_t src_dev, uint64_t src_ino
 );
 int32_t bc_avf_file_size(
     const uint8_t *path_bytes, size_t path_len,
     uint64_t *out_size
 );
-int32_t bc_avf_atomic_rename(
+int32_t bc_avf_publish_file(
     const uint8_t *tmp_bytes, size_t tmp_len,
-    const uint8_t *dst_bytes, size_t dst_len
+    const uint8_t *dst_bytes, size_t dst_len,
+    uint64_t src_dev, uint64_t src_ino,
+    int32_t allow_overwrite
 );
-void bc_avf_unlink_path(const uint8_t *path_bytes, size_t path_len);
-uint32_t bc_avf_getpid(void);
 uint64_t bc_avf_process_rss_bytes(void);
 
 #ifdef __cplusplus

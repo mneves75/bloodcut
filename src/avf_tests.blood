@@ -1,0 +1,148 @@
+namespace bloodcut.avf_tests
+
+priv fn test_fixture(name: str) -> str {
+    ".scratch/fixtures/${name}"
+}
+
+test "avf bridge validates probe, exact 30/1 fps, keyframes, silences, and refuses bad media" {
+    provide {
+        std.sys.Host,
+        bloodcut.AvfObjc,
+        bloodcut.AvfShim,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.BlockSys,
+        objc.DarwinAutoreleasePool,
+        objc.DarwinArc,
+        objc.DarwinBlockRuntime,
+    } {
+        let h264 = test_fixture("sample_1080p_h264.mp4")
+        let exists = std.sys.Fs.exists(h264) catch { _ => false }
+        if !exists { return }
+
+        let sess = bloodcut.MediaSession.open(h264) catch {
+            bloodcut.MediaError { code: _, message: _ } => {
+                assert false
+                return
+            }
+        }
+        defer sess.close()
+        assert sess.info.width == 1920u32
+        assert sess.info.height == 1080u32
+        assert sess.info.codec == bloodcut.CODEC_H264
+        assert sess.info.fps_num == 30u32
+        assert sess.info.fps_den == 1u32
+        assert sess.info.src_ino != 0u64
+        assert sess.info.audio_track_count == 1u32
+        assert sess.info.audio_sample_rate == 48000u32
+
+        let kfs = sess.scan_keyframes() catch { _ => [] }
+        assert kfs.len() >= 5u64
+        for kf in kfs {
+            assert kf < sess.info.duration_ns
+        }
+
+        // Verify explicit BGRA8 vs RGBA8 decode actually swaps R and B channels (red testsrc2 bar).
+        let bgra = sess.decode_frame(0u64, true, 160u32, 90u32, bloodcut.PIXEL_BGRA8) catch { _ => { assert false; return } }
+        let rgba = sess.decode_frame(0u64, true, 160u32, 90u32, bloodcut.PIXEL_RGBA8) catch { _ => { assert false; return } }
+        assert bgra.width == rgba.width && bgra.height == rgba.height
+        let px_off = (45u64 * bgra.width.to_u64() + 10u64) * 4u64
+        assert bgra.pixels[px_off] == rgba.pixels[px_off + 2u64]
+        assert bgra.pixels[px_off + 2u64] == rgba.pixels[px_off]
+        assert rgba.pixels[px_off + 3u64] == 255u8
+
+        // Reject corrupt MP4 cleanly.
+        let corrupt_err: i32 = 0i32
+        try {
+            let cs = bloodcut.MediaSession.open(test_fixture("corrupt_truncated.mp4"))?
+            cs.close()
+        } catch {
+            bloodcut.MediaError { code, message: _ } => { corrupt_err = code }
+        }
+        assert corrupt_err == bloodcut.BC_ERR_CORRUPT
+
+        // Reject MKV container cleanly.
+        let mkv_err: i32 = 0i32
+        try {
+            let ms = bloodcut.MediaSession.open(test_fixture("unsupported_sample.mkv"))?
+            ms.close()
+        } catch {
+            bloodcut.MediaError { code, message: _ } => { mkv_err = code }
+        }
+        assert mkv_err == bloodcut.BC_ERR_UNSUPPORTED
+    }
+}
+
+test "avf bridge refuses non-ftyp disguised mp4, remote URL, RENAME_EXCL collision, and source overwrite" {
+    provide {
+        std.sys.Host,
+        bloodcut.AvfObjc,
+        bloodcut.AvfShim,
+        objc.Runtime,
+        objc.TryRuntime,
+        objc.ArcRuntime,
+        objc.BlockSys,
+        objc.DarwinAutoreleasePool,
+        objc.DarwinArc,
+        objc.DarwinBlockRuntime,
+    } {
+        let dir = std.r#test.TempDir.with_prefix("bloodcut-gate-") catch { _ => { assert false; return } }
+        defer std.r#test.TempDir.close(move dir) catch { _ => () }
+
+        let fake_mp4 = dir.join("fake.mp4") catch { _ => { assert false; return } }
+        std.sys.Fs.write(fake_mp4, std.bytes.of_str("NOT_AN_MP4_CONTAINER_HEADER_BYTES")) catch { _ => { assert false; return } }
+        let fake_err: i32 = 0i32
+        try {
+            let s = bloodcut.MediaSession.open(fake_mp4)?
+            s.close()
+        } catch {
+            bloodcut.MediaError { code, message: _ } => { fake_err = code }
+        }
+        assert fake_err == bloodcut.BC_ERR_CORRUPT
+
+        let url_err: i32 = 0i32
+        try {
+            let s = bloodcut.MediaSession.open("https://example.com/clip.mp4")?
+            s.close()
+        } catch {
+            bloodcut.MediaError { code, message: _ } => { url_err = code }
+        }
+        assert url_err == bloodcut.BC_ERR_UNSUPPORTED
+
+        let h264 = test_fixture("sample_1080p_h264.mp4")
+        let exists = std.sys.Fs.exists(h264) catch { _ => false }
+        if !exists { return }
+        let sess = bloodcut.MediaSession.open(h264) catch { _ => { assert false; return } }
+        defer sess.close()
+
+        // RENAME_EXCL must refuse overwriting an existing destination file.
+        let existing = dir.join("existing.mp4") catch { _ => { assert false; return } }
+        std.sys.Fs.write(existing, std.bytes.of_str("keep-me")) catch { _ => { assert false; return } }
+        let ranges: Vec<bloodcut.BcRangeNs> = [bloodcut.BcRangeNs { start_ns: 0u64, end_ns: 2000000000u64 }]
+        let ex_err: i32 = 0i32
+        try {
+            let _ = sess.export_fast_copy(ranges.view_of(), existing, 0u64, false)?
+        } catch {
+            bloodcut.MediaError { code, message: _ } => { ex_err = code }
+        }
+        assert ex_err == bloodcut.BC_ERR_EXISTS
+        let kept = std.sys.Fs.read_text(existing) catch { _ => "" }
+        assert kept == "keep-me"
+
+        // Source overwrite MUST be refused even with allow_overwrite = true!
+        let src_err: i32 = 0i32
+        try {
+            let _ = sess.export_fast_copy(ranges.view_of(), h264, 0u64, true)?
+        } catch {
+            bloodcut.MediaError { code, message: _ } => { src_err = code }
+        }
+        assert src_err == bloodcut.BC_ERR_SAME_FILE
+
+        // Fresh destination succeeds cleanly and is non-empty.
+        let fresh = dir.join("fresh_fast.mp4") catch { _ => { assert false; return } }
+        let stats = sess.export_fast_copy(ranges.view_of(), fresh, 0u64, false) catch { _ => { assert false; return } }
+        assert stats.output_bytes > 1000u64
+        assert stats.extra_audio_tracks_dropped == 0u32
+    }
+}

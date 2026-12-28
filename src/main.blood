@@ -158,22 +158,22 @@ priv fn run_export(src: str, dst: str, spec: str, fast: bool) -> u8 needs {
             write_line("SNAP start_req_ms=${r.start_ns / 1000000u64} snapped_ms=${snapped_s / 1000000u64} delta_ms=-${delta_ms}\n")
             use_ranges.push(BcRangeNs { start_ns: snapped_s, end_ns: r.end_ns })
         }
-        let stats = sess.export_fast_copy(use_ranges.view_of(), dst, 0u64, 1u64) catch {
+        let stats = sess.export_fast_copy(use_ranges.view_of(), dst, 0u64, false) catch {
             MediaError { code, message } => {
                 std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
                 return 3u8
             }
         }
-        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} fallback=${stats.used_packet_fallback}\n")
+        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} extra_audio_dropped=${stats.extra_audio_tracks_dropped}\n")
         0u8
     } else {
-        let stats = sess.export_precise(raw_ranges.view_of(), dst, 0u64, 1u64) catch {
+        let stats = sess.export_precise(raw_ranges.view_of(), dst, 0u64, false) catch {
             MediaError { code, message } => {
                 std.sys.Stdio.eprintln("ERROR export (${code}): ${message}")
                 return 3u8
             }
         }
-        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes}\n")
+        write_line("EXPORT mode=${stats.mode_label} elapsed_ms=${stats.elapsed_ms} out_bytes=${stats.output_bytes} src_bytes=${stats.source_bytes} hdr_downconverted=${stats.hdr_downconverted}\n")
         0u8
     }
 }
@@ -205,14 +205,14 @@ priv fn run_bench(path: str, shot_path: str) -> u8 needs {
     ]
     for i in 0..12u64 {
         let ts = (dur * i) / 12u64
-        let f = sess.decode_frame(ts, false, 192u32, 108u32) catch {
+        let f = sess.decode_frame(ts, false, 192u32, 108u32, PIXEL_RGBA8) catch {
             MediaError { code: _, message } => {
                 std.sys.Stdio.eprintln("ERROR thumb: ${message}")
                 return 5u8
             }
         }
         if i < 6u64 {
-            img_ids[i] = sh.upload_image(f.bgra.view_of(), f.width.to_u64(), f.height.to_u64())
+            img_ids[i] = sh.upload_image(f.pixels.view_of(), f.width.to_u64(), f.height.to_u64())
         }
     }
     let thumb_ms = (std.perf.now_ns() - t_th0) / 1000000u64
@@ -234,13 +234,13 @@ priv fn run_bench(path: str, shot_path: str) -> u8 needs {
     for i in 0..20u64 {
         let t0 = std.perf.now_ns()
         let ts = (dur * (i * 3u64 % 20u64)) / 20u64
-        let f = sess.decode_frame(ts, false, 640u32, 360u32) catch {
+        let f = sess.decode_frame(ts, false, 640u32, 360u32, PIXEL_BGRA8) catch {
             MediaError { code: _, message } => {
                 std.sys.Stdio.eprintln("ERROR scrub: ${message}")
                 return 5u8
             }
         }
-        let _ = sh.upload_external(main_slot, f.bgra.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
+        let _ = sh.upload_external(main_slot, f.pixels.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
         state.frame_idx = i
         let kind = scene.step_with(state, mut sh, text, draw_spike)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -258,7 +258,7 @@ priv fn run_bench(path: str, shot_path: str) -> u8 needs {
         for k in 0..8u64 {
             let off = k * 120000000u64
             let ts = if center + off < dur { center + off } else { dur - 1000000u64 }
-            let f = sess.decode_frame(ts, false, 260u32, 146u32) catch {
+            let f = sess.decode_frame(ts, false, 260u32, 146u32, PIXEL_BGRA8) catch {
                 MediaError { code: _, message } => {
                     std.sys.Stdio.eprintln("ERROR tile: ${message}")
                     return 5u8
@@ -276,7 +276,7 @@ priv fn run_bench(path: str, shot_path: str) -> u8 needs {
             let idx = c * 8u64 + kf
             let fv = cut_frames.get_view(idx)
             if fv is .Some(df) {
-                let _ = sh.upload_external(cut_slots[c], df.bgra.view_of(), df.width.to_u64(), df.height.to_u64(), ui.PixelOrder.Bgra8)
+                let _ = sh.upload_external(cut_slots[c], df.pixels.view_of(), df.width.to_u64(), df.height.to_u64(), ui.PixelOrder.Bgra8)
             }
         }
         state.frame_idx = fr

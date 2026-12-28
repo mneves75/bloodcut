@@ -8,6 +8,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <dispatch/dispatch.h>
 #import <errno.h>
+#import <fcntl.h>
 #import <limits.h>
 #import <mach/mach.h>
 #import <math.h>
@@ -43,6 +44,16 @@ static NSString *bc_string_from_bytes(const uint8_t *bytes, size_t len) {
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding];
 }
 
+static char *bc_dup_cstr(const uint8_t *bytes, size_t len) {
+    if (!bytes || len == 0 || len > PATH_MAX) return NULL;
+    if (memchr(bytes, '\0', len) != NULL) return NULL;
+    char *s = (char *)malloc(len + 1);
+    if (!s) return NULL;
+    memcpy(s, bytes, len);
+    s[len] = '\0';
+    return s;
+}
+
 static uint32_t bc_container_from_path(NSString *path) {
     NSString *ext = [[path pathExtension] lowercaseString];
     if ([ext isEqualToString:@"mp4"]) return BC_CONTAINER_MP4;
@@ -61,6 +72,37 @@ static uint32_t bc_codec_from_track(AVAssetTrack *track) {
     if (sub == kCMVideoCodecType_H264) return BC_CODEC_H264;
     if (sub == kCMVideoCodecType_HEVC) return BC_CODEC_HEVC;
     return BC_CODEC_UNKNOWN;
+}
+
+static uint32_t bc_track_is_hdr(AVAssetTrack *track) {
+    if (!track || track.formatDescriptions.count == 0) return 0u;
+    CMFormatDescriptionRef fmt = (__bridge CMFormatDescriptionRef)track.formatDescriptions[0];
+    if (!fmt) return 0u;
+    CFTypeRef tf = CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_TransferFunction);
+    if (tf && CFGetTypeID(tf) == CFStringGetTypeID()) {
+        CFStringRef tfs = (CFStringRef)tf;
+        if (CFEqual(tfs, kCMFormatDescriptionTransferFunction_SMPTE_ST_2084_PQ) ||
+            CFEqual(tfs, kCMFormatDescriptionTransferFunction_ITU_R_2100_HLG) ||
+            CFEqual(tfs, kCMFormatDescriptionTransferFunction_Linear)) {
+            return 1u;
+        }
+    }
+    CFTypeRef depth = CMFormatDescriptionGetExtension(fmt, kCMFormatDescriptionExtension_Depth);
+    if (depth && CFGetTypeID(depth) == CFNumberGetTypeID()) {
+        int d = 0;
+        if (CFNumberGetValue((CFNumberRef)depth, kCFNumberIntType, &d) && d > 24) {
+            // Note: 24-bit is standard 8bpc RGB; some 10-bit profiles report 30+.
+            return 1u;
+        }
+    }
+    return 0u;
+}
+
+static int bc_has_isobmff_ftyp(int fd) {
+    uint8_t hdr[12];
+    ssize_t n = pread(fd, hdr, sizeof(hdr), 0);
+    if (n < 12) return 0;
+    return memcmp(hdr + 4, "ftyp", 4) == 0;
 }
 
 static uint64_t bc_cmtime_to_ns(CMTime t) {
@@ -93,18 +135,18 @@ static void bc_fps_rational(float nominal_fps, uint32_t *out_num, uint32_t *out_
         return;
     }
     struct { double fps; uint32_t num; uint32_t den; } known[] = {
-        { 23.976, 24000u, 1001u },
         { 24.0, 24u, 1u },
         { 25.0, 25u, 1u },
-        { 29.97, 30000u, 1001u },
         { 30.0, 30u, 1u },
         { 50.0, 50u, 1u },
-        { 59.94, 60000u, 1001u },
         { 60.0, 60u, 1u },
         { 120.0, 120u, 1u },
+        { 23.976023976, 24000u, 1001u },
+        { 29.970029970, 30000u, 1001u },
+        { 59.940059940, 60000u, 1001u },
     };
     for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
-        if (fabs((double)nominal_fps - known[i].fps) < 0.05) {
+        if (fabs((double)nominal_fps - known[i].fps) < 0.005) {
             *out_num = known[i].num;
             *out_den = known[i].den;
             return;
@@ -236,13 +278,13 @@ void bc_avf_job_cancel(uint64_t token) {
     pthread_mutex_unlock(&g_reg_mu);
 }
 
-static int bc_job_is_cancelled(uint64_t token) {
+int32_t bc_avf_job_is_cancelled(uint64_t token) {
     if (token == 0) return 0;
     uint32_t slot = (uint32_t)(token & 0xFFu);
     uint64_t gen = token >> 8;
     if (slot >= BC_MAX_SLOTS) return 0;
     pthread_mutex_lock(&g_reg_mu);
-    int c = 0;
+    int32_t c = 0;
     if (g_jobs[slot].used && g_jobs[slot].gen == gen) {
         c = atomic_load(&g_jobs[slot].cancelled);
     }
@@ -290,7 +332,7 @@ void bc_avf_job_destroy(uint64_t token) {
     pthread_mutex_unlock(&g_reg_mu);
 }
 
-// ---------- Container / Probe ----------
+// ---------- Container / Magic-Byte Admission & Probe ----------
 
 int32_t bc_avf_probe_asset(
     const void *av_url_asset,
@@ -313,15 +355,10 @@ int32_t bc_avf_probe_asset(
                 bc_set_err(err_buf, err_cap, err_len, "invalid UTF-8 file path");
                 return BC_ERR_ARG;
             }
-
-            struct stat st;
-            if (stat([path fileSystemRepresentation], &st) != 0) {
-                bc_set_err(err_buf, err_cap, err_len, "source file not found or unreadable");
-                return BC_ERR_NOT_FOUND;
-            }
-            if (!S_ISREG(st.st_mode)) {
-                bc_set_err(err_buf, err_cap, err_len, "source path is not a regular file");
-                return BC_ERR_ARG;
+            // Reject URL-like schemes before touching filesystem or AVFoundation.
+            if ([path containsString:@"://"]) {
+                bc_set_err(err_buf, err_cap, err_len, "remote URLs are refused: BloodCut v1 is local-file-only");
+                return BC_ERR_UNSUPPORTED;
             }
 
             uint32_t container = bc_container_from_path(path);
@@ -330,7 +367,34 @@ int32_t bc_avf_probe_asset(
                 return BC_ERR_UNSUPPORTED;
             }
 
+            const char *fs_path = [path fileSystemRepresentation];
+            int fd = open(fs_path, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) {
+                bc_set_err(err_buf, err_cap, err_len, "source file not found or unreadable");
+                return BC_ERR_NOT_FOUND;
+            }
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(fd);
+                bc_set_err(err_buf, err_cap, err_len, "source path is not a regular file");
+                return BC_ERR_ARG;
+            }
+            int has_ftyp = bc_has_isobmff_ftyp(fd);
+            close(fd);
+            if (!has_ftyp) {
+                bc_set_err(err_buf, err_cap, err_len, "invalid container signature: missing ISO BMFF ftyp header");
+                return BC_ERR_CORRUPT;
+            }
+
             AVURLAsset *asset = (__bridge AVURLAsset *)av_url_asset;
+            if (!asset.URL || !asset.URL.isFileURL) {
+                bc_set_err(err_buf, err_cap, err_len, "non-local media URL refused");
+                return BC_ERR_UNSUPPORTED;
+            }
+            if (asset.hasProtectedContent) {
+                bc_set_err(err_buf, err_cap, err_len, "DRM-protected media cannot be edited");
+                return BC_ERR_UNSUPPORTED;
+            }
             if (!asset.isReadable || !asset.isPlayable) {
                 bc_set_err(err_buf, err_cap, err_len, "media file is corrupt or not playable by AVFoundation");
                 return BC_ERR_CORRUPT;
@@ -366,9 +430,7 @@ int32_t bc_avf_probe_asset(
             }
 
             uint64_t dur_ns = bc_cmtime_to_ns(asset.duration);
-            if (dur_ns == 0) {
-                dur_ns = bc_cmtime_to_ns(vtrack.timeRange.duration);
-            }
+            if (dur_ns == 0) dur_ns = bc_cmtime_to_ns(vtrack.timeRange.duration);
             if (dur_ns == 0) {
                 bc_set_err(err_buf, err_cap, err_len, "media has zero or invalid duration");
                 return BC_ERR_CORRUPT;
@@ -377,14 +439,37 @@ int32_t bc_avf_probe_asset(
             uint32_t fps_num = 30u, fps_den = 1u;
             bc_fps_rational(vtrack.nominalFrameRate, &fps_num, &fps_den);
 
+            uint32_t a_count = audio_tracks ? (uint32_t)audio_tracks.count : 0u;
+            uint32_t a_rate = 48000u;
+            uint32_t a_ch = 2u;
+            if (a_count > 0 && audio_tracks[0].formatDescriptions.count > 0) {
+                CMFormatDescriptionRef afmt = (__bridge CMFormatDescriptionRef)audio_tracks[0].formatDescriptions[0];
+                const AudioStreamBasicDescription *asbd = afmt ? CMAudioFormatDescriptionGetStreamBasicDescription(afmt) : NULL;
+                if (asbd) {
+                    if (asbd->mSampleRate >= 8000.0 && asbd->mSampleRate <= 96000.0) {
+                        a_rate = (uint32_t)llround(asbd->mSampleRate);
+                    }
+                    if (asbd->mChannelsPerFrame == 1u || asbd->mChannelsPerFrame == 2u) {
+                        a_ch = asbd->mChannelsPerFrame;
+                    }
+                }
+            }
+
             out_info->duration_ns = dur_ns;
             out_info->file_size_bytes = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
+            out_info->src_dev = (uint64_t)st.st_dev;
+            out_info->src_ino = (uint64_t)st.st_ino;
+            out_info->first_pts_ns = bc_cmtime_to_ns(vtrack.timeRange.start);
             out_info->width = (uint32_t)llround(dw);
             out_info->height = (uint32_t)llround(dh);
             out_info->codec = codec;
             out_info->container = container;
             out_info->timescale = vtrack.naturalTimeScale > 0 ? (uint32_t)vtrack.naturalTimeScale : 60000u;
-            out_info->has_audio = (audio_tracks && audio_tracks.count > 0) ? 1u : 0u;
+            out_info->has_audio = a_count > 0u ? 1u : 0u;
+            out_info->audio_track_count = a_count;
+            out_info->audio_sample_rate = a_rate;
+            out_info->audio_channels = a_ch;
+            out_info->is_hdr = bc_track_is_hdr(vtrack);
             out_info->fps_num = fps_num;
             out_info->fps_den = fps_den;
             out_info->nominal_fps = (double)fps_num / (double)fps_den;
@@ -402,6 +487,7 @@ int32_t bc_avf_probe_asset(
 
 int32_t bc_avf_scan_keyframes(
     const void *av_url_asset,
+    uint64_t duration_ns,
     uint64_t *out_ns,
     size_t max_count,
     size_t *out_count,
@@ -446,10 +532,13 @@ int32_t bc_avf_scan_keyframes(
             }
 
             size_t count = 0;
-            uint64_t last_ns = UINT64_MAX;
             while (reader.status == AVAssetReaderStatusReading && count < max_count) {
                 CMSampleBufferRef sb = [out copyNextSampleBuffer];
                 if (!sb) break;
+                if (CMSampleBufferGetNumSamples(sb) == 0 || !CMSampleBufferDataIsReady(sb)) {
+                    CFRelease(sb);
+                    continue;
+                }
                 BOOL is_sync = YES;
                 CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sb, false);
                 if (atts && CFArrayGetCount(atts) > 0) {
@@ -462,25 +551,36 @@ int32_t bc_avf_scan_keyframes(
                 if (is_sync) {
                     CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
                     uint64_t ns = bc_cmtime_to_ns(pts);
-                    if (count == 0 || ns > last_ns) {
-                        out_ns[count++] = ns;
-                        last_ns = ns;
+                    if (duration_ns == 0 || ns < duration_ns) {
+                        BOOL dup = NO;
+                        for (size_t k = 0; k < count; k++) {
+                            if (out_ns[k] == ns) { dup = YES; break; }
+                        }
+                        if (!dup) out_ns[count++] = ns;
                     }
                 }
                 CFRelease(sb);
             }
-            if (reader.status == AVAssetReaderStatusReading) {
-                [reader cancelReading];
-            }
+            if (reader.status == AVAssetReaderStatusReading) [reader cancelReading];
             if (reader.status == AVAssetReaderStatusFailed) {
                 bc_set_err_ns(err_buf, err_cap, err_len, reader.error.localizedDescription);
                 return BC_ERR_CORRUPT;
             }
-            *out_count = count;
+            // Insertion sort (handles B-frame reordered presentation timestamps cleanly).
+            for (size_t i = 1; i < count; i++) {
+                uint64_t key = out_ns[i];
+                size_t j = i;
+                while (j > 0 && out_ns[j - 1] > key) {
+                    out_ns[j] = out_ns[j - 1];
+                    j--;
+                }
+                out_ns[j] = key;
+            }
             if (count == 0) {
                 out_ns[0] = 0;
-                *out_count = 1;
+                count = 1;
             }
+            *out_count = count;
             return BC_OK;
         } @catch (NSException *ex) {
             bc_set_err_ns(err_buf, err_cap, err_len, ex.reason ?: ex.name);
@@ -516,9 +616,7 @@ int32_t bc_avf_detect_silences(
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
             NSArray<AVAssetTrack *> *audio_tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
 #pragma clang diagnostic pop
-            if (!audio_tracks || audio_tracks.count == 0) {
-                return BC_OK;
-            }
+            if (!audio_tracks || audio_tracks.count == 0) return BC_OK;
 
             NSError *err = nil;
             AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
@@ -538,17 +636,13 @@ int32_t bc_avf_detect_silences(
                 AVLinearPCMIsNonInterleaved: @NO,
             };
             AVAssetReaderTrackOutput *out = [[AVAssetReaderTrackOutput alloc] initWithTrack:audio_tracks[0] outputSettings:pcm_settings];
-            if (![reader canAddOutput:out]) {
-                return BC_OK;
-            }
+            if (![reader canAddOutput:out]) return BC_OK;
             [reader addOutput:out];
-            if (![reader startReading]) {
-                return BC_OK;
-            }
+            if (![reader startReading]) return BC_OK;
 
             float lin_thresh = powf(10.0f, threshold_db / 20.0f);
             float sq_thresh = lin_thresh * lin_thresh;
-            const size_t win_samples = (size_t)(sample_rate * 0.05); // 50ms RMS window
+            const size_t win_samples = (size_t)(sample_rate * 0.05);
             const uint64_t win_ns = 50000000ULL;
 
             double sum_sq = 0.0;
@@ -581,14 +675,12 @@ int32_t bc_avf_detect_silences(
                                         in_silence = 1;
                                         sil_start_ns = cur_ns;
                                     }
-                                } else {
-                                    if (in_silence) {
-                                        uint64_t dur = cur_ns > sil_start_ns ? cur_ns - sil_start_ns : 0;
-                                        if (dur >= min_dur_ns && found < max_ranges) {
-                                            out_ranges[found++] = (BcRangeNs){ sil_start_ns, cur_ns };
-                                        }
-                                        in_silence = 0;
+                                } else if (in_silence) {
+                                    uint64_t dur = cur_ns > sil_start_ns ? cur_ns - sil_start_ns : 0;
+                                    if (dur >= min_dur_ns && found < max_ranges) {
+                                        out_ranges[found++] = (BcRangeNs){ sil_start_ns, cur_ns };
                                     }
+                                    in_silence = 0;
                                 }
                                 cur_ns += win_ns;
                             }
@@ -613,15 +705,16 @@ int32_t bc_avf_detect_silences(
     }
 }
 
-// ---------- BGRA8 Frame Decoder ----------
+// ---------- BGRA8 / RGBA8 Frame Decoder ----------
 
-int32_t bc_avf_decode_frame_bgra(
+int32_t bc_avf_decode_frame(
     const void *av_img_gen,
     uint64_t time_ns,
     int32_t exact,
     uint32_t max_w,
     uint32_t max_h,
-    uint8_t *out_bgra,
+    int32_t pixel_order,
+    uint8_t *out_px,
     size_t out_cap,
     uint32_t *out_w,
     uint32_t *out_h,
@@ -632,8 +725,12 @@ int32_t bc_avf_decode_frame_bgra(
 ) {
     @autoreleasepool {
         @try {
-            if (!av_img_gen || !out_bgra || !out_w || !out_h || max_w == 0 || max_h == 0) {
+            if (!av_img_gen || !out_px || !out_w || !out_h || max_w == 0 || max_h == 0) {
                 bc_set_err(err_buf, err_cap, err_len, "invalid frame decode arguments");
+                return BC_ERR_ARG;
+            }
+            if (pixel_order != BC_PIXEL_BGRA8 && pixel_order != BC_PIXEL_RGBA8) {
+                bc_set_err(err_buf, err_cap, err_len, "invalid pixel order");
                 return BC_ERR_ARG;
             }
             if (max_w > BC_MAX_DIM || max_h > BC_MAX_DIM) {
@@ -678,7 +775,7 @@ int32_t bc_avf_decode_frame_bgra(
                 __builtin_mul_overflow(row_bytes, ch, &need) ||
                 need > out_cap) {
                 CGImageRelease(cg);
-                bc_set_err(err_buf, err_cap, err_len, "caller BGRA buffer too small");
+                bc_set_err(err_buf, err_cap, err_len, "caller pixel buffer too small");
                 return BC_ERR_ARG;
             }
 
@@ -688,8 +785,11 @@ int32_t bc_avf_decode_frame_bgra(
                 bc_set_err(err_buf, err_cap, err_len, "failed to create RGB color space");
                 return BC_ERR_CORRUPT;
             }
-            CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
-            CGContextRef ctx = CGBitmapContextCreate(out_bgra, cw, ch, 8, row_bytes, cs, bi);
+            // BGRA8 for upload_external(PixelOrder.Bgra8); RGBA8 for upload_image().
+            CGBitmapInfo bi = (pixel_order == BC_PIXEL_RGBA8)
+                ? (CGBitmapInfo)(kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast)
+                : (CGBitmapInfo)(kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+            CGContextRef ctx = CGBitmapContextCreate(out_px, cw, ch, 8, row_bytes, cs, bi);
             CGColorSpaceRelease(cs);
             if (!ctx) {
                 CGImageRelease(cg);
@@ -700,9 +800,8 @@ int32_t bc_avf_decode_frame_bgra(
             CGContextRelease(ctx);
             CGImageRelease(cg);
 
-            // Force opaque alpha so sRGB blending in Metal matches decoded video cleanly.
             for (size_t i = 3; i < need; i += 4) {
-                out_bgra[i] = 255u;
+                out_px[i] = 255u;
             }
 
             *out_w = (uint32_t)cw;
@@ -716,7 +815,7 @@ int32_t bc_avf_decode_frame_bgra(
     }
 }
 
-// ---------- Composition Helper ----------
+// ---------- Composition Helper (strict audio error propagation) ----------
 
 static AVMutableComposition *bc_build_composition(
     AVURLAsset *asset,
@@ -764,7 +863,7 @@ static AVMutableComposition *bc_build_composition(
 
         NSError *err = nil;
         if (![dst_v insertTimeRange:tr ofTrack:src_v atTime:cursor error:&err]) {
-            bc_set_err_ns(err_buf, err_cap, err_len, err.localizedDescription);
+            bc_set_err_ns(err_buf, err_cap, err_len, err.localizedDescription ?: @"video track insert failed");
             return nil;
         }
         if (dst_a && src_a) {
@@ -772,7 +871,11 @@ static AVMutableComposition *bc_build_composition(
             if (CMTIME_COMPARE_INLINE(start, <, a_dur)) {
                 CMTime a_end = CMTIME_COMPARE_INLINE(end, <, a_dur) ? end : a_dur;
                 CMTimeRange atr = CMTimeRangeMake(start, CMTimeSubtract(a_end, start));
-                [dst_a insertTimeRange:atr ofTrack:src_a atTime:cursor error:nil];
+                NSError *aerr = nil;
+                if (![dst_a insertTimeRange:atr ofTrack:src_a atTime:cursor error:&aerr]) {
+                    bc_set_err_ns(err_buf, err_cap, err_len, aerr.localizedDescription ?: @"audio track insert failed");
+                    return nil;
+                }
             }
         }
         cursor = CMTimeAdd(cursor, dur);
@@ -784,7 +887,7 @@ static AVMutableComposition *bc_build_composition(
     return comp;
 }
 
-// ---------- Fast Copy (AVAssetExportPresetPassthrough) ----------
+// ---------- Fast Copy (AVAssetExportPresetPassthrough only; never silently re-encodes) ----------
 
 void *bc_avf_prepare_fast_copy_session(
     const void *av_url_asset,
@@ -822,7 +925,6 @@ void *bc_avf_prepare_fast_copy_session(
                 bc_set_err(err_buf, err_cap, err_len, "container does not support lossless passthrough for this codec");
                 return NULL;
             }
-            unlink([tmp_path fileSystemRepresentation]);
             session.outputURL = [NSURL fileURLWithPath:tmp_path];
             session.outputFileType = ft;
             session.shouldOptimizeForNetworkUse = NO;
@@ -857,224 +959,6 @@ int32_t bc_avf_session_error(
     }
 }
 
-// ---------- Fast Copy Packet-Level Fallback (Lossless Bitstream Retiming) ----------
-
-int32_t bc_avf_export_fast_copy_packets(
-    const void *av_url_asset,
-    const BcRangeNs *ranges,
-    size_t range_count,
-    const uint8_t *tmp_path_bytes,
-    size_t tmp_path_len,
-    uint32_t container,
-    uint64_t cancel_token,
-    uint8_t *err_buf,
-    size_t err_cap,
-    size_t *err_len
-) {
-    @autoreleasepool {
-        @try {
-            if (!av_url_asset || !ranges || range_count == 0 || !tmp_path_bytes || tmp_path_len == 0) {
-                bc_set_err(err_buf, err_cap, err_len, "invalid packet passthrough args");
-                return BC_ERR_ARG;
-            }
-            NSString *tmp_path = bc_string_from_bytes(tmp_path_bytes, tmp_path_len);
-            if (!tmp_path) {
-                bc_set_err(err_buf, err_cap, err_len, "invalid output path");
-                return BC_ERR_ARG;
-            }
-            unlink([tmp_path fileSystemRepresentation]);
-            AVURLAsset *asset = (__bridge AVURLAsset *)av_url_asset;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-            NSArray<AVAssetTrack *> *video_tracks = [asset tracksWithMediaType:AVMediaTypeVideo];
-            NSArray<AVAssetTrack *> *audio_tracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-#pragma clang diagnostic pop
-            if (!video_tracks || video_tracks.count == 0) {
-                bc_set_err(err_buf, err_cap, err_len, "source has no video track");
-                return BC_ERR_CORRUPT;
-            }
-            AVAssetTrack *src_v = video_tracks[0];
-            AVAssetTrack *src_a = (audio_tracks && audio_tracks.count > 0) ? audio_tracks[0] : nil;
-
-            NSError *err = nil;
-            AVAssetWriter *writer = [[AVAssetWriter alloc] initWithURL:[NSURL fileURLWithPath:tmp_path]
-                                                              fileType:bc_filetype_for_container(container)
-                                                                 error:&err];
-            if (!writer || err) {
-                bc_set_err_ns(err_buf, err_cap, err_len, err.localizedDescription);
-                return BC_ERR_EXPORT;
-            }
-
-            CMFormatDescriptionRef v_fmt = (__bridge CMFormatDescriptionRef)src_v.formatDescriptions[0];
-            AVAssetWriterInput *w_v = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeVideo outputSettings:nil sourceFormatHint:v_fmt];
-            w_v.transform = src_v.preferredTransform;
-            w_v.expectsMediaDataInRealTime = NO;
-            if (![writer canAddInput:w_v]) {
-                bc_set_err(err_buf, err_cap, err_len, "writer cannot accept passthrough video input");
-                return BC_ERR_EXPORT;
-            }
-            [writer addInput:w_v];
-
-            AVAssetWriterInput *w_a = nil;
-            if (src_a && src_a.formatDescriptions.count > 0) {
-                CMFormatDescriptionRef a_fmt = (__bridge CMFormatDescriptionRef)src_a.formatDescriptions[0];
-                w_a = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio outputSettings:nil sourceFormatHint:a_fmt];
-                w_a.expectsMediaDataInRealTime = NO;
-                if ([writer canAddInput:w_a]) {
-                    [writer addInput:w_a];
-                } else {
-                    w_a = nil;
-                }
-            }
-
-            if (![writer startWriting]) {
-                bc_set_err_ns(err_buf, err_cap, err_len, writer.error.localizedDescription);
-                return BC_ERR_EXPORT;
-            }
-            [writer startSessionAtSourceTime:kCMTimeZero];
-
-            int32_t ts = src_v.naturalTimeScale > 0 ? src_v.naturalTimeScale : 60000;
-            CMTime cursor = kCMTimeZero;
-            uint64_t total_ns = 0;
-            for (size_t i = 0; i < range_count; i++) {
-                if (ranges[i].end_ns > ranges[i].start_ns) total_ns += (ranges[i].end_ns - ranges[i].start_ns);
-            }
-            uint64_t done_ns = 0;
-
-            for (size_t i = 0; i < range_count; i++) {
-                if (bc_job_is_cancelled(cancel_token)) {
-                    [writer cancelWriting];
-                    unlink([tmp_path fileSystemRepresentation]);
-                    bc_set_err(err_buf, err_cap, err_len, "export cancelled");
-                    return BC_ERR_CANCELLED;
-                }
-                if (ranges[i].end_ns <= ranges[i].start_ns) continue;
-                CMTime start = bc_ns_to_cmtime(ranges[i].start_ns, ts);
-                CMTime end = bc_ns_to_cmtime(ranges[i].end_ns, ts);
-                CMTime dur = CMTimeSubtract(end, start);
-                CMTimeRange tr = CMTimeRangeMake(start, dur);
-
-                AVAssetReader *reader = [[AVAssetReader alloc] initWithAsset:asset error:&err];
-                if (!reader || err) {
-                    [writer cancelWriting];
-                    unlink([tmp_path fileSystemRepresentation]);
-                    bc_set_err_ns(err_buf, err_cap, err_len, err.localizedDescription);
-                    return BC_ERR_EXPORT;
-                }
-                reader.timeRange = tr;
-                AVAssetReaderTrackOutput *r_v = [[AVAssetReaderTrackOutput alloc] initWithTrack:src_v outputSettings:nil];
-                [reader addOutput:r_v];
-                AVAssetReaderTrackOutput *r_a = nil;
-                if (w_a && src_a) {
-                    r_a = [[AVAssetReaderTrackOutput alloc] initWithTrack:src_a outputSettings:nil];
-                    [reader addOutput:r_a];
-                }
-                if (![reader startReading]) {
-                    [writer cancelWriting];
-                    unlink([tmp_path fileSystemRepresentation]);
-                    bc_set_err_ns(err_buf, err_cap, err_len, reader.error.localizedDescription);
-                    return BC_ERR_EXPORT;
-                }
-
-                CMTime offset = CMTimeSubtract(cursor, start);
-                BOOL v_done = NO;
-                BOOL a_done = (r_a == nil);
-                CMTime seg_max_end = cursor;
-
-                while (!v_done || !a_done) {
-                    if (bc_job_is_cancelled(cancel_token)) {
-                        [reader cancelReading];
-                        [writer cancelWriting];
-                        unlink([tmp_path fileSystemRepresentation]);
-                        bc_set_err(err_buf, err_cap, err_len, "export cancelled");
-                        return BC_ERR_CANCELLED;
-                    }
-                    BOOL did_work = NO;
-                    if (!v_done && w_v.readyForMoreMediaData) {
-                        did_work = YES;
-                        CMSampleBufferRef sb = [r_v copyNextSampleBuffer];
-                        if (!sb) {
-                            v_done = YES;
-                        } else {
-                            CMItemCount tc = 0;
-                            CMSampleBufferGetSampleTimingInfoArray(sb, 0, NULL, &tc);
-                            if (tc > 0) {
-                                CMSampleTimingInfo *ti = (CMSampleTimingInfo *)calloc((size_t)tc, sizeof(CMSampleTimingInfo));
-                                if (ti && CMSampleBufferGetSampleTimingInfoArray(sb, tc, ti, &tc) == noErr) {
-                                    for (CMItemCount k = 0; k < tc; k++) {
-                                        if (CMTIME_IS_VALID(ti[k].presentationTimeStamp))
-                                            ti[k].presentationTimeStamp = CMTimeAdd(ti[k].presentationTimeStamp, offset);
-                                        if (CMTIME_IS_VALID(ti[k].decodeTimeStamp))
-                                            ti[k].decodeTimeStamp = CMTimeAdd(ti[k].decodeTimeStamp, offset);
-                                    }
-                                    CMSampleBufferRef retimed = NULL;
-                                    if (CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, sb, tc, ti, &retimed) == noErr && retimed) {
-                                        CMTime pe = CMTimeAdd(CMSampleBufferGetPresentationTimeStamp(retimed), CMSampleBufferGetDuration(retimed));
-                                        if (CMTIME_COMPARE_INLINE(pe, >, seg_max_end)) seg_max_end = pe;
-                                        [w_v appendSampleBuffer:retimed];
-                                        CFRelease(retimed);
-                                    }
-                                }
-                                free(ti);
-                            }
-                            CFRelease(sb);
-                        }
-                    }
-                    if (!a_done && w_a && w_a.readyForMoreMediaData) {
-                        did_work = YES;
-                        CMSampleBufferRef sb = [r_a copyNextSampleBuffer];
-                        if (!sb) {
-                            a_done = YES;
-                        } else {
-                            CMItemCount tc = 0;
-                            CMSampleBufferGetSampleTimingInfoArray(sb, 0, NULL, &tc);
-                            if (tc > 0) {
-                                CMSampleTimingInfo *ti = (CMSampleTimingInfo *)calloc((size_t)tc, sizeof(CMSampleTimingInfo));
-                                if (ti && CMSampleBufferGetSampleTimingInfoArray(sb, tc, ti, &tc) == noErr) {
-                                    for (CMItemCount k = 0; k < tc; k++) {
-                                        if (CMTIME_IS_VALID(ti[k].presentationTimeStamp))
-                                            ti[k].presentationTimeStamp = CMTimeAdd(ti[k].presentationTimeStamp, offset);
-                                        if (CMTIME_IS_VALID(ti[k].decodeTimeStamp))
-                                            ti[k].decodeTimeStamp = CMTimeAdd(ti[k].decodeTimeStamp, offset);
-                                    }
-                                    CMSampleBufferRef retimed = NULL;
-                                    if (CMSampleBufferCreateCopyWithNewTiming(kCFAllocatorDefault, sb, tc, ti, &retimed) == noErr && retimed) {
-                                        [w_a appendSampleBuffer:retimed];
-                                        CFRelease(retimed);
-                                    }
-                                }
-                                free(ti);
-                            }
-                            CFRelease(sb);
-                        }
-                    }
-                    if (!did_work) usleep(1000);
-                }
-                cursor = seg_max_end;
-                done_ns += (ranges[i].end_ns - ranges[i].start_ns);
-                if (total_ns > 0) bc_job_set_progress(cancel_token, (uint32_t)((done_ns * 980ULL) / total_ns));
-            }
-
-            [w_v markAsFinished];
-            if (w_a) [w_a markAsFinished];
-            dispatch_semaphore_t done = dispatch_semaphore_create(0);
-            [writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
-            dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-
-            if (writer.status != AVAssetWriterStatusCompleted) {
-                unlink([tmp_path fileSystemRepresentation]);
-                bc_set_err_ns(err_buf, err_cap, err_len, writer.error.localizedDescription ?: @"packet passthrough failed");
-                return BC_ERR_EXPORT;
-            }
-            bc_job_set_progress(cancel_token, 1000u);
-            return BC_OK;
-        } @catch (NSException *ex) {
-            bc_set_err_ns(err_buf, err_cap, err_len, ex.reason ?: ex.name);
-            return BC_ERR_EXPORT;
-        }
-    }
-}
-
 // ---------- Precise Export (Frame-Accurate VideoToolbox Re-Encode) ----------
 
 int32_t bc_avf_export_precise(
@@ -1085,6 +969,8 @@ int32_t bc_avf_export_precise(
     size_t tmp_path_len,
     uint32_t container,
     uint32_t codec,
+    uint32_t audio_sample_rate,
+    uint32_t audio_channels,
     uint64_t cancel_token,
     uint8_t *err_buf,
     size_t err_cap,
@@ -1101,7 +987,6 @@ int32_t bc_avf_export_precise(
                 bc_set_err(err_buf, err_cap, err_len, "invalid output path");
                 return BC_ERR_ARG;
             }
-            unlink([tmp_path fileSystemRepresentation]);
 
             AVURLAsset *asset = (__bridge AVURLAsset *)av_url_asset;
             AVMutableComposition *comp = bc_build_composition(asset, ranges, range_count, err_buf, err_cap, err_len);
@@ -1130,6 +1015,9 @@ int32_t bc_avf_export_precise(
             r_v.alwaysCopiesSampleData = NO;
             [reader addOutput:r_v];
 
+            uint32_t target_rate = (audio_sample_rate >= 8000u && audio_sample_rate <= 96000u) ? audio_sample_rate : 48000u;
+            uint32_t target_ch = (audio_channels == 1u || audio_channels == 2u) ? audio_channels : 2u;
+
             AVAssetReaderTrackOutput *r_a = nil;
             if (atrack) {
                 NSDictionary *a_read_opts = @{
@@ -1138,14 +1026,15 @@ int32_t bc_avf_export_precise(
                     AVLinearPCMIsBigEndianKey: @NO,
                     AVLinearPCMIsFloatKey: @NO,
                     AVLinearPCMIsNonInterleaved: @NO,
-                    AVSampleRateKey: @48000,
-                    AVNumberOfChannelsKey: @2,
+                    AVSampleRateKey: @(target_rate),
+                    AVNumberOfChannelsKey: @(target_ch),
                 };
                 r_a = [[AVAssetReaderTrackOutput alloc] initWithTrack:atrack outputSettings:a_read_opts];
                 if ([reader canAddOutput:r_a]) {
                     [reader addOutput:r_a];
                 } else {
-                    r_a = nil;
+                    bc_set_err(err_buf, err_cap, err_len, "cannot attach audio reader for precise export");
+                    return BC_ERR_EXPORT;
                 }
             }
 
@@ -1163,7 +1052,6 @@ int32_t bc_avf_export_precise(
                 bc_set_err(err_buf, err_cap, err_len, "invalid video dimensions for re-encode");
                 return BC_ERR_EXPORT;
             }
-            // Match source codec; scale bitrate proportionally to pixel count (reasonable floor/ceiling).
             double pixels = (double)vw * (double)vh;
             int64_t bitrate = (int64_t)llround(pixels * 4.0);
             if (bitrate < 2000000) bitrate = 2000000;
@@ -1191,17 +1079,17 @@ int32_t bc_avf_export_precise(
             if (r_a) {
                 NSDictionary *a_write_opts = @{
                     AVFormatIDKey: @(kAudioFormatMPEG4AAC),
-                    AVSampleRateKey: @48000,
-                    AVNumberOfChannelsKey: @2,
-                    AVEncoderBitRateKey: @128000,
+                    AVSampleRateKey: @(target_rate),
+                    AVNumberOfChannelsKey: @(target_ch),
+                    AVEncoderBitRateKey: @(target_ch == 1u ? 96000 : 128000),
                 };
                 w_a = [[AVAssetWriterInput alloc] initWithMediaType:AVMediaTypeAudio outputSettings:a_write_opts];
                 w_a.expectsMediaDataInRealTime = NO;
                 if ([writer canAddInput:w_a]) {
                     [writer addInput:w_a];
                 } else {
-                    w_a = nil;
-                    r_a = nil;
+                    bc_set_err(err_buf, err_cap, err_len, "AAC encoder cannot accept audio configuration");
+                    return BC_ERR_EXPORT;
                 }
             }
 
@@ -1223,7 +1111,7 @@ int32_t bc_avf_export_precise(
 
             while (!v_done || !a_done) {
                 @autoreleasepool {
-                    if (bc_job_is_cancelled(cancel_token)) {
+                    if (bc_avf_job_is_cancelled(cancel_token)) {
                         cancelled = 1;
                         break;
                     }
@@ -1267,7 +1155,6 @@ int32_t bc_avf_export_precise(
             if (cancelled) {
                 [reader cancelReading];
                 [writer cancelWriting];
-                unlink([tmp_path fileSystemRepresentation]);
                 bc_set_err(err_buf, err_cap, err_len, "export cancelled");
                 return BC_ERR_CANCELLED;
             }
@@ -1278,7 +1165,6 @@ int32_t bc_avf_export_precise(
                 NSString *m = writer.error.localizedDescription ?: reader.error.localizedDescription ?: @"precise export failed";
                 [reader cancelReading];
                 [writer cancelWriting];
-                unlink([tmp_path fileSystemRepresentation]);
                 bc_set_err_ns(err_buf, err_cap, err_len, m);
                 return BC_ERR_EXPORT;
             }
@@ -1288,7 +1174,6 @@ int32_t bc_avf_export_precise(
             dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
 
             if (writer.status != AVAssetWriterStatusCompleted) {
-                unlink([tmp_path fileSystemRepresentation]);
                 bc_set_err_ns(err_buf, err_cap, err_len, writer.error.localizedDescription ?: @"precise export finish failed");
                 return BC_ERR_EXPORT;
             }
@@ -1301,44 +1186,80 @@ int32_t bc_avf_export_precise(
     }
 }
 
-// ---------- Safe Filesystem & Runtime Helpers ----------
+// ---------- Private Staging Dir & RENAME_EXCL Publication ----------
 
-static char *bc_dup_cstr(const uint8_t *bytes, size_t len) {
-    if (!bytes || len == 0 || len > PATH_MAX) return NULL;
-    if (memchr(bytes, '\0', len) != NULL) return NULL;
-    char *s = (char *)malloc(len + 1);
-    if (!s) return NULL;
-    memcpy(s, bytes, len);
-    s[len] = '\0';
-    return s;
+int32_t bc_avf_create_stage_dir(
+    const uint8_t *dst_bytes, size_t dst_len,
+    uint8_t *out_dir, size_t out_cap, size_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    char *dst = bc_dup_cstr(dst_bytes, dst_len);
+    if (!dst || !out_dir || out_cap == 0) {
+        free(dst);
+        return BC_ERR_ARG;
+    }
+    char *slash = strrchr(dst, '/');
+    char parent[PATH_MAX];
+    if (!slash) {
+        snprintf(parent, sizeof(parent), ".");
+    } else if (slash == dst) {
+        snprintf(parent, sizeof(parent), "/");
+    } else {
+        size_t plen = (size_t)(slash - dst);
+        if (plen >= sizeof(parent)) {
+            free(dst);
+            return BC_ERR_ARG;
+        }
+        memcpy(parent, dst, plen);
+        parent[plen] = '\0';
+    }
+    free(dst);
+
+    char tmpl[PATH_MAX];
+    int written = snprintf(tmpl, sizeof(tmpl), "%s/.bloodcut-tmp-XXXXXX", parent);
+    if (written <= 0 || (size_t)written >= sizeof(tmpl)) return BC_ERR_ARG;
+    if (!mkdtemp(tmpl)) return BC_ERR_IO;
+
+    size_t dlen = strlen(tmpl);
+    if (dlen > out_cap) {
+        rmdir(tmpl);
+        return BC_ERR_ARG;
+    }
+    memcpy(out_dir, tmpl, dlen);
+    if (out_len) *out_len = dlen;
+    return BC_OK;
 }
 
-int32_t bc_avf_same_file(
-    const uint8_t *a_bytes, size_t a_len,
-    const uint8_t *b_bytes, size_t b_len
+void bc_avf_cleanup_stage_dir(
+    const uint8_t *dir_bytes, size_t dir_len,
+    const uint8_t *file_bytes, size_t file_len
 ) {
-    char *a = bc_dup_cstr(a_bytes, a_len);
-    char *b = bc_dup_cstr(b_bytes, b_len);
-    if (!a || !b) {
-        free(a);
-        free(b);
-        return 0;
+    char *f = bc_dup_cstr(file_bytes, file_len);
+    if (f) {
+        unlink(f);
+        free(f);
     }
-    int32_t same = 0;
-    struct stat sa, sb;
-    if (stat(a, &sa) == 0 && stat(b, &sb) == 0 && sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) {
-        same = 1;
+    char *d = bc_dup_cstr(dir_bytes, dir_len);
+    if (d) {
+        rmdir(d);
+        free(d);
     }
-    if (!same) {
-        char ra[PATH_MAX];
-        char rb[PATH_MAX];
-        if (realpath(a, ra) != NULL && realpath(b, rb) != NULL && strcmp(ra, rb) == 0) {
-            same = 1;
-        }
+}
+
+int32_t bc_avf_matches_identity(
+    const uint8_t *path_bytes, size_t path_len,
+    uint64_t src_dev, uint64_t src_ino
+) {
+    if (src_ino == 0) return 0;
+    char *p = bc_dup_cstr(path_bytes, path_len);
+    if (!p) return 0;
+    struct stat st;
+    int match = 0;
+    if (stat(p, &st) == 0 && (uint64_t)st.st_dev == src_dev && (uint64_t)st.st_ino == src_ino) {
+        match = 1;
     }
-    free(a);
-    free(b);
-    return same;
+    free(p);
+    return match;
 }
 
 int32_t bc_avf_file_size(const uint8_t *path_bytes, size_t path_len, uint64_t *out_size) {
@@ -1347,16 +1268,18 @@ int32_t bc_avf_file_size(const uint8_t *path_bytes, size_t path_len, uint64_t *o
     char *p = bc_dup_cstr(path_bytes, path_len);
     if (!p) return BC_ERR_ARG;
     struct stat st;
-    int r = stat(p, &st);
+    int r = lstat(p, &st);
     free(p);
     if (r != 0 || !S_ISREG(st.st_mode)) return BC_ERR_IO;
     *out_size = st.st_size > 0 ? (uint64_t)st.st_size : 0u;
     return BC_OK;
 }
 
-int32_t bc_avf_atomic_rename(
+int32_t bc_avf_publish_file(
     const uint8_t *tmp_bytes, size_t tmp_len,
-    const uint8_t *dst_bytes, size_t dst_len
+    const uint8_t *dst_bytes, size_t dst_len,
+    uint64_t src_dev, uint64_t src_ino,
+    int32_t allow_overwrite
 ) {
     char *t = bc_dup_cstr(tmp_bytes, tmp_len);
     char *d = bc_dup_cstr(dst_bytes, dst_len);
@@ -1365,22 +1288,21 @@ int32_t bc_avf_atomic_rename(
         free(d);
         return BC_ERR_ARG;
     }
-    int r = rename(t, d);
-    if (r != 0) unlink(t);
+    // Always block overwriting the opened Source Media inode (even with allow_overwrite).
+    struct stat dst_st;
+    if (src_ino != 0 && stat(d, &dst_st) == 0 &&
+        (uint64_t)dst_st.st_dev == src_dev && (uint64_t)dst_st.st_ino == src_ino) {
+        free(t);
+        free(d);
+        return BC_ERR_SAME_FILE;
+    }
+    int r = allow_overwrite ? rename(t, d) : renamex_np(t, d, RENAME_EXCL);
+    int saved_errno = errno;
     free(t);
     free(d);
-    return r == 0 ? BC_OK : BC_ERR_IO;
-}
-
-void bc_avf_unlink_path(const uint8_t *path_bytes, size_t path_len) {
-    char *p = bc_dup_cstr(path_bytes, path_len);
-    if (!p) return;
-    unlink(p);
-    free(p);
-}
-
-uint32_t bc_avf_getpid(void) {
-    return (uint32_t)getpid();
+    if (r == 0) return BC_OK;
+    if (!allow_overwrite && saved_errno == EEXIST) return BC_ERR_EXISTS;
+    return BC_ERR_IO;
 }
 
 uint64_t bc_avf_process_rss_bytes(void) {
