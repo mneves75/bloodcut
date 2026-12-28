@@ -176,8 +176,8 @@ test "export target validation refuses empty, bad ext, and same source path" {
 test "timecode formatting and cut paging over 25 proposed cuts" {
     assert bloodcut.format_timecode_ms(65432u64) == "01:05.432"
     assert bloodcut.format_timecode_ms(0u64) == "00:00.000"
-    assert bloodcut.cut_page_count(0u64) == 1u64
-    assert bloodcut.cut_page_count(12u64) == 1u64
-    assert bloodcut.cut_page_count(13u64) == 2u64
-    assert bloodcut.cut_page_count(25u64) == 3u64
+    assert bloodcut.cut_page_count(0u64, bloodcut.MAX_PREVIEW_TILES) == 1u64
+    assert bloodcut.cut_page_count(12u64, bloodcut.MAX_PREVIEW_TILES) == 1u64
+    assert bloodcut.cut_page_count(13u64, bloodcut.MAX_PREVIEW_TILES) == 2u64
+    assert bloodcut.cut_page_count(25u64, bloodcut.MAX_PREVIEW_TILES) == 3u64
 }

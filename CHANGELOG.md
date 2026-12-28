@@ -2,6 +2,14 @@
 
 All notable changes to BloodCut are documented in this file.
 
+## [0.2.0] - Unreleased
+
+- Batch cut previews and timeline thumbnails with AVFoundation. Share duplicate timestamps and retain compressed pixels only when smaller. Nine-cut preparation fell from 11,492 to 1,383 ms in the [three-run comparison](README.md#measurements-for-020).
+- Fit complete card rows above the timeline, keep transport and header controls stable, and preserve the visible range across resizes.
+- Reject malformed, unordered and overlapping CLI ranges. Preserve continuous splits and count restored footage once. Scan edit lists beyond the former 16-entry limit.
+- Bind the export receipt to its source until completion and handle repeated cancellation. Use the same worker for GUI, CLI and bridge tests.
+- Generate fixtures before verification, check benchmark uploads and screenshots, and document [three model counterexamples](docs/model/README.md).
+
 ## [0.1.0] - 2026-12-28
 
 Initial public release of BloodCut, built with Blood `0.0.25` (`store vintage #e480e909`).

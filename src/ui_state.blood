@@ -51,6 +51,13 @@ pub struct ExportReceipt {
     pub hdr_downconverted: bool
 }
 
+@derive(Copy, Eq, Show)
+pub enum ExportPhase {
+    Idle
+    Running
+    Cancelling
+}
+
 pub struct StudioState {
     pub has_media: bool = false
     pub media: MediaMeta
@@ -61,12 +68,10 @@ pub struct StudioState {
     pub preview_all: bool = false
     pub hovered_cut: Option<u64> = .None
     pub cut_page: u64 = 0u64
+    pub page_size: u64 = MAX_PREVIEW_TILES
     pub splice_phase_ms: u64 = 0u64
     pub last_tick_ns: u64 = 0u64
-    pub last_scrub_ns: u64 = 0u64
-    pub loading: bool = false
-    pub loading_msg: str = ""
-    pub exporting: bool = false
+    pub export_phase: ExportPhase = .Idle
     pub export_permille: u32 = 0u32
     pub error_msg: str = ""
     pub status_msg: str = ""
@@ -83,7 +88,8 @@ pub struct StudioState {
     pub want_haptic: bool = false
     pub want_decode_main: bool = false
     pub want_decode_page: bool = false
-    pub decode_page_gen: u64 = 0u64
+    pub preview_ready: bool = false
+    pub preview_failed: bool = false
 }
 
 pub fn empty_media_meta() -> MediaMeta {
@@ -128,8 +134,21 @@ pub fn StudioState.new() -> StudioState {
     }
 }
 
+pub fn StudioState.exporting(s: StudioState) -> bool {
+    !(s.export_phase is .Idle)
+}
+
 pub fn StudioState.is_preview_active(s: StudioState) -> bool {
-    s.preview_all || s.hovered_cut is .Some(_)
+    !s.preview_failed && (s.preview_all || s.hovered_cut is .Some(_)) && s.plan.proposed_cut_count() > 0u64
+}
+
+pub fn StudioState.clear_error(mut s: StudioState) {
+    s.error_msg = ""
+    if s.preview_failed {
+        s.preview_all = false
+        s.preview_failed = false
+        s.want_decode_page = true
+    }
 }
 
 pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
@@ -143,18 +162,29 @@ pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
     s.hovered_cut = .None
     s.cut_page = 0u64
     s.splice_phase_ms = 0u64
-    s.loading = false
-    s.loading_msg = ""
-    s.error_msg = ""
+    s.last_tick_ns = 0u64
+    s.clear_error()
     s.receipt = .None
     s.status_msg = "Ready"
     s.want_decode_main = true
     s.want_decode_page = true
-    s.decode_page_gen += 1u64
+}
+
+pub fn StudioState.fit_deck(mut s: StudioState, w: f32, h: f32) {
+    let cols = cut_deck_cols_for_width(w)
+    // Reserve toolbar, page controls, transport, timeline and footer before sizing rows.
+    let reserved = if s.error_msg.is_empty() { 300.0 } else { 352.0 }
+    let rows = std.num.max<u64>(1u64, (std.num.max<f32>(h - reserved, 0.0) / 154.0).to_u64())
+    let capacity = std.num.min<u64>(MAX_PREVIEW_TILES, rows * cols)
+    if capacity == s.page_size { return }
+    s.cut_page = s.cut_page * s.page_size / capacity
+    s.page_size = capacity
+    s.hovered_cut = .None
+    s.want_decode_page = true
 }
 
 pub fn StudioState.clamp_cut_page(mut s: StudioState) {
-    let pages = cut_page_count(s.plan.proposed_cut_count())
+    let pages = cut_page_count(s.plan.proposed_cut_count(), s.page_size)
     if s.cut_page >= pages {
         s.cut_page = pages - 1u64
     }
@@ -173,10 +203,10 @@ pub fn StudioState.base_name(s: StudioState) -> str {
 pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
     match msg {
         .Noop => ()
-        .OpenDialog => { s.want_open_dialog = true }
-        .PastePath => { s.want_paste_path = true }
+        .OpenDialog => { s.want_open_dialog = !s.exporting() }
+        .PastePath => { s.want_paste_path = !s.exporting() }
         .AutoPauses => {
-            if s.has_media && !s.exporting {
+            if s.has_media && !s.exporting() {
                 s.want_auto_pauses = true
                 s.status_msg = "Scanning audio pauses…"
             }
@@ -185,7 +215,6 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             if s.has_media && s.plan.split_at(s.playhead_ns, s.media) {
                 s.status_msg = "Split at ${format_timecode_ns(s.playhead_ns)}"
                 s.want_decode_page = true
-                s.decode_page_gen += 1u64
             }
         }
         .ToggleCurrentSegment => {
@@ -194,7 +223,6 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
                     if s.plan.toggle_segment(idx) {
                         s.clamp_cut_page()
                         s.want_decode_page = true
-                        s.decode_page_gen += 1u64
                         s.status_msg = if s.plan.segments[idx].keep { "Segment restored" } else { "Segment marked as cut" }
                     }
                 }
@@ -204,7 +232,6 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             if s.has_media && s.plan.set_in_point(s.playhead_ns, s.media) {
                 s.clamp_cut_page()
                 s.want_decode_page = true
-                s.decode_page_gen += 1u64
                 s.status_msg = "Trim In set to ${format_timecode_ns(s.playhead_ns)}"
             }
         }
@@ -212,7 +239,6 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             if s.has_media && s.plan.set_out_point(s.playhead_ns, s.media) {
                 s.clamp_cut_page()
                 s.want_decode_page = true
-                s.decode_page_gen += 1u64
                 s.status_msg = "Trim Out set to ${format_timecode_ns(s.playhead_ns)}"
             }
         }
@@ -220,7 +246,6 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             if s.plan.undo() {
                 s.clamp_cut_page()
                 s.want_decode_page = true
-                s.decode_page_gen += 1u64
                 s.status_msg = "Undid edit"
             }
         }
@@ -228,21 +253,19 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             if s.plan.redo() {
                 s.clamp_cut_page()
                 s.want_decode_page = true
-                s.decode_page_gen += 1u64
                 s.status_msg = "Redid edit"
             }
         }
         .SetMode { mode } => {
             s.mode = mode
             s.want_decode_page = true
-            s.decode_page_gen += 1u64
             s.status_msg = match mode {
                 .FastCopy => "Fast Copy: keyframe-aligned lossless passthrough"
                 .PreciseExport => "Precise Export: frame-accurate VideoToolbox re-encode"
             }
         }
         .StartExport => {
-            if s.has_media && !s.exporting {
+            if s.has_media && !s.exporting() {
                 if s.plan.kept_duration_ns() == 0u64 {
                     s.error_msg = "Cannot export: all segments are marked as Cut."
                 } else {
@@ -251,7 +274,8 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             }
         }
         .CancelExport => {
-            if s.exporting {
+            if s.export_phase is .Running {
+                s.export_phase = .Cancelling
                 s.want_cancel_export = true
                 s.status_msg = "Cancelling export…"
             }
@@ -261,7 +285,7 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
                 s.want_reveal_path = r.path.clone()
             }
         }
-        .DismissError => { s.error_msg = "" }
+        .DismissError => { s.clear_error() }
         .DismissReceipt => { s.receipt = .None }
         .TogglePlay => {
             if s.has_media { s.playing = !s.playing }
@@ -290,11 +314,8 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             }
         }
         .TogglePreviewAll => {
-            s.preview_all = !s.preview_all
-            if s.preview_all {
-                s.want_decode_page = true
-                s.decode_page_gen += 1u64
-            }
+            if s.preview_failed { s.clear_error() }
+            s.preview_all = !s.preview_all && s.plan.proposed_cut_count() > 0u64
         }
         .SelectCut { cut_idx } => {
             let cuts = s.plan.proposed_cut_indices()
@@ -313,7 +334,6 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
                     s.clamp_cut_page()
                     s.hovered_cut = .None
                     s.want_decode_page = true
-                    s.decode_page_gen += 1u64
                     s.status_msg = "Restored cut segment"
                 }
             }
@@ -326,16 +346,14 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
                 s.cut_page -= 1u64
                 s.hovered_cut = .None
                 s.want_decode_page = true
-                s.decode_page_gen += 1u64
             }
         }
         .NextCutPage => {
-            let pages = cut_page_count(s.plan.proposed_cut_count())
+            let pages = cut_page_count(s.plan.proposed_cut_count(), s.page_size)
             if s.cut_page + 1u64 < pages {
                 s.cut_page += 1u64
                 s.hovered_cut = .None
                 s.want_decode_page = true
-                s.decode_page_gen += 1u64
             }
         }
         .Tick { now_ns } => {
@@ -345,7 +363,7 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
                 16666667u64
             }
             s.last_tick_ns = now_ns
-            if s.is_preview_active() && s.plan.proposed_cut_count() > 0u64 {
+            if s.is_preview_active() {
                 s.splice_phase_ms = (s.splice_phase_ms + (dt_ns / 1000000u64)) % SPLICE_WINDOW_MS
             }
             if s.playing && s.has_media {

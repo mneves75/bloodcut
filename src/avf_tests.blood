@@ -4,6 +4,23 @@ priv fn test_fixture(name: str) -> str {
     ".scratch/fixtures/${name}"
 }
 
+// Use the shipping async worker for both fixture exports and publication assertions.
+priv fn copy_clip(sess: bloodcut.MediaSession, ranges: [bloodcut.BcRangeNs], dst: str, overwrite: bool) -> u64 needs { bloodcut.AvfShim } fails { bloodcut.MediaError } {
+    let job = bloodcut.AvfShim.job_create()
+    defer bloodcut.AvfShim.job_destroy(job)
+    let rc = sess.start_export_async(job, dst, ranges, true, bloodcut.CONTAINER_MP4, overwrite, 0u64, 0u64)
+    if rc != bloodcut.BC_OK { fail bloodcut.MediaError { code: rc, message: "start failed" } }
+    bloodcut.AvfShim.job_wait(job)
+    let bytes = 0u64
+    let ms = 0u64
+    let err = Vec.filled<u8>(bloodcut.ERR_BUF_BYTES, 0u8)
+    let n = 0u64
+    let es = err.slice_mut(0u64, bloodcut.ERR_BUF_BYTES)
+    let status = bloodcut.AvfShim.job_poll(job, mut bytes, mut ms, mut es, mut n)
+    if status != 1i32 { fail bloodcut.MediaError { code: status, message: "export failed" } }
+    bytes
+}
+
 test "avf bridge validates probe, exact 30/1 fps, keyframes, silences, and refuses bad media" {
     provide {
         std.sys.Host,
@@ -12,14 +29,11 @@ test "avf bridge validates probe, exact 30/1 fps, keyframes, silences, and refus
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
-        objc.BlockSys,
         objc.DarwinAutoreleasePool,
         objc.DarwinArc,
-        objc.DarwinBlockRuntime,
     } {
         let h264 = test_fixture("sample_1080p_h264.mp4")
-        let exists = std.sys.Fs.exists(h264) catch { _ => false }
-        if !exists { return }
+        assert (std.sys.Fs.exists(h264) catch { _ => false })
 
         let sess = bloodcut.MediaSession.open(h264) catch {
             bloodcut.MediaError { code: _, message: _ } => {
@@ -45,6 +59,13 @@ test "avf bridge validates probe, exact 30/1 fps, keyframes, silences, and refus
         assert kfs[3] == 6000000000u64
         assert kfs[4] == 8000000000u64
         assert kfs[5] == 10000000000u64
+
+        let silences = sess.detect_silences(-35.0, 600000000u64) catch { _ => [] }
+        assert silences.len() == 2u64
+        for pause in silences {
+            assert pause.end_ns > pause.start_ns + 600000000u64
+            assert pause.end_ns <= sess.info.duration_ns
+        }
 
         // Capped scan MUST return BC_ERR_OVERFLOW instead of silently truncating.
         let ov_err: i32 = 0i32
@@ -94,10 +115,8 @@ test "avf bridge refuses non-ftyp disguised mp4, remote URL, RENAME_EXCL collisi
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
-        objc.BlockSys,
         objc.DarwinAutoreleasePool,
         objc.DarwinArc,
-        objc.DarwinBlockRuntime,
     } {
         let dir = std.r#test.TempDir.with_prefix("bloodcut-gate-") catch { _ => { assert false; return } }
         defer std.r#test.TempDir.close(move dir) catch { _ => () }
@@ -123,8 +142,7 @@ test "avf bridge refuses non-ftyp disguised mp4, remote URL, RENAME_EXCL collisi
         assert url_err == bloodcut.BC_ERR_UNSUPPORTED
 
         let h264 = test_fixture("sample_1080p_h264.mp4")
-        let exists = std.sys.Fs.exists(h264) catch { _ => false }
-        if !exists { return }
+        assert (std.sys.Fs.exists(h264) catch { _ => false })
         let sess = bloodcut.MediaSession.open(h264) catch { _ => { assert false; return } }
         defer sess.close()
 
@@ -134,7 +152,7 @@ test "avf bridge refuses non-ftyp disguised mp4, remote URL, RENAME_EXCL collisi
         let ranges: Vec<bloodcut.BcRangeNs> = [bloodcut.BcRangeNs { start_ns: 0u64, end_ns: 2000000000u64 }]
         let ex_err: i32 = 0i32
         try {
-            let _ = sess.export_fast_copy(ranges.view_of(), existing, 0u64, false)?
+            let _ = copy_clip(sess, ranges.view_of(), existing, false)?
         } catch {
             bloodcut.MediaError { code, message: _ } => { ex_err = code }
         }
@@ -145,7 +163,7 @@ test "avf bridge refuses non-ftyp disguised mp4, remote URL, RENAME_EXCL collisi
         // Source overwrite MUST be refused even with allow_overwrite = true!
         let src_err: i32 = 0i32
         try {
-            let _ = sess.export_fast_copy(ranges.view_of(), h264, 0u64, true)?
+            let _ = copy_clip(sess, ranges.view_of(), h264, true)?
         } catch {
             bloodcut.MediaError { code, message: _ } => { src_err = code }
         }
@@ -153,9 +171,8 @@ test "avf bridge refuses non-ftyp disguised mp4, remote URL, RENAME_EXCL collisi
 
         // Fresh destination succeeds cleanly and is non-empty.
         let fresh = dir.join("fresh_fast.mp4") catch { _ => { assert false; return } }
-        let stats = sess.export_fast_copy(ranges.view_of(), fresh, 0u64, false) catch { _ => { assert false; return } }
-        assert stats.output_bytes > 1000u64
-        assert stats.extra_audio_tracks_dropped == 0u32
+        let stats = copy_clip(sess, ranges.view_of(), fresh, false) catch { _ => { assert false; return } }
+        assert stats > 1000u64
     }
 }
 
@@ -167,14 +184,11 @@ test "avf async export blocks source inode swap, honours cancel-before-publish, 
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
-        objc.BlockSys,
         objc.DarwinAutoreleasePool,
         objc.DarwinArc,
-        objc.DarwinBlockRuntime,
     } {
         let h264 = test_fixture("sample_1080p_h264.mp4")
-        let exists = std.sys.Fs.exists(h264) catch { _ => false }
-        if !exists { return }
+        assert (std.sys.Fs.exists(h264) catch { _ => false })
 
         let dir = std.r#test.TempDir.with_prefix("bloodcut-sec-") catch { _ => { assert false; return } }
         defer std.r#test.TempDir.close(move dir) catch { _ => () }
@@ -201,7 +215,7 @@ test "avf async export blocks source inode swap, honours cancel-before-publish, 
             bloodcut.AvfShim.job_poll(cjob, mut cob, mut cel, mut es, mut cen)
         }
         bloodcut.AvfShim.job_destroy(cjob)
-        assert cpst == -1i32
+        assert cpst == bloodcut.BC_ERR_CANCELLED
         assert !(std.sys.Fs.exists(cancel_dst) catch { _ => true })
 
         // 2. Identity-bound overwrite refuses when target inode changed, succeeds when inode matches.
@@ -227,7 +241,7 @@ test "avf async export blocks source inode swap, honours cancel-before-publish, 
             bloodcut.AvfShim.job_poll(bjob, mut cob, mut cel, mut es, mut cen)
         }
         bloodcut.AvfShim.job_destroy(bjob)
-        assert bpst == -1i32
+        assert bpst == bloodcut.BC_ERR_EXISTS
         assert (std.sys.Fs.read_text(dst_id) catch { _ => "" }) == "second-keep"
 
         // Current inode matches -> overwrite succeeds.
@@ -247,12 +261,12 @@ test "avf async export blocks source inode swap, honours cancel-before-publish, 
 
         // 3. Source pathname swap between open and async export MUST fail and create no output.
         let swap_src = dir.join("swap_src.mp4") catch { _ => { assert false; return } }
-        let _ = base_sess.export_fast_copy(ranges.view_of(), swap_src, 0u64, false) catch { _ => { assert false; return } }
+        let _ = copy_clip(base_sess, ranges.view_of(), swap_src, false) catch { _ => { assert false; return } }
         let swap_sess = bloodcut.MediaSession.open(swap_src) catch { _ => { assert false; return } }
         defer swap_sess.close()
 
         let swap_new = dir.join("swap_new.mp4") catch { _ => { assert false; return } }
-        let _ = base_sess.export_fast_copy(ranges.view_of(), swap_new, 0u64, false) catch { _ => { assert false; return } }
+        let _ = copy_clip(base_sess, ranges.view_of(), swap_new, false) catch { _ => { assert false; return } }
         let sn_b = std.bytes.of_str(swap_new)
         let ss_b = std.bytes.of_str(swap_src)
         assert bloodcut.AvfShim.publish_file(sn_b.view_of(), ss_b.view_of(), 0u64, 0u64, 1i32, 0u64, 0u64) == bloodcut.BC_OK
@@ -266,7 +280,7 @@ test "avf async export blocks source inode swap, honours cancel-before-publish, 
             bloodcut.AvfShim.job_poll(sjob, mut cob, mut cel, mut es, mut cen)
         }
         bloodcut.AvfShim.job_destroy(sjob)
-        assert spst == -1i32
+        assert spst == bloodcut.BC_ERR_IO
         assert !(std.sys.Fs.exists(swap_out) catch { _ => true })
     }
 }

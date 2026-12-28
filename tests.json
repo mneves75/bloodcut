@@ -1,0 +1,235 @@
+{
+  "date": "2026-12-28",
+  "environment": "Apple M4, macOS 27.3.1 arm64, Blood 0.0.25, Retina 2x",
+  "workload": {
+    "input": "synthetic 10 s HEVC 3840x2160, 30 fps, AAC mono, 2 s GOP",
+    "win": "1280x800",
+    "cuts": 9,
+    "slotsPerCut": 24,
+    "scrubs": 20,
+    "presentationFrames": 48,
+    "rss_mb": "MiB sampled after presentation loop, integer truncation",
+    "runs": "Three separate launches per revision, same fixtures. Test timing is one run with fixtures prepared."
+  },
+  "baseline": {
+    "commit": "ce0f5106c6afc69ca92c9bbda82d0aeaba62bb32",
+    "tests": {
+      "executed": 14,
+      "passed": 14,
+      "skipped": 0,
+      "seconds": 6.75,
+      "maxRssBytes": 954793984
+    },
+    "runs": {
+      "open_ms": [21, 25, 35],
+      "thumb12_ms": [864, 692, 879],
+      "ring24_decode_ms": [12429, 11396, 11492],
+      "scrub_p50_ms": [71, 57, 69],
+      "scrub_p95_ms": [94, 80, 91],
+      "scrub_mean_ms": [73, 48, 61],
+      "scrub_max_ms": [264, 80, 94],
+      "preview_ms": [402, 406, 396],
+      "rss_mb": [123, 123, 123],
+      "peakRssBytes": [140656640, 139919360, 137969664],
+      "peakFootprintBytes": [193594352, 193299464, 189957128]
+    }
+  },
+  "candidate": {
+    "version": "0.2.0",
+    "measurement": "3424562b36113507e73e0782b2cced77a70169d0",
+    "tests": {
+      "executed": 14,
+      "passed": 14,
+      "skipped": 0,
+      "seconds": 5.57,
+      "maxRssBytes": 959938560
+    },
+    "runs": {
+      "open_ms": [41, 34, 36],
+      "thumb12_ms": [428, 431, 425],
+      "ring24_decode_ms": [1383, 1391, 1372],
+      "scrub_p50_ms": [73, 71, 65],
+      "scrub_p95_ms": [91, 92, 93],
+      "scrub_mean_ms": [64, 63, 61],
+      "scrub_max_ms": [91, 94, 94],
+      "preview_ms": [421, 410, 410],
+      "rss_mb": [101, 102, 104],
+      "peakRssBytes": [146112512, 145965056, 144293888],
+      "peakFootprintBytes": [182158320, 182191088, 182240240]
+    }
+  },
+  "exports": [
+    {
+      "file": "h264_fast_mid.mp4",
+      "durationSeconds": 3.3,
+      "videoPackets": 99,
+      "elapsedMs": 8,
+      "bytes": 2733962,
+      "matchedVideoPackets": 99
+    },
+    {
+      "file": "h264_precise_mid.mp4",
+      "durationSeconds": 2.6,
+      "videoPackets": 78,
+      "elapsedMs": 539,
+      "bytes": 2748118,
+      "matchedVideoPackets": null
+    },
+    {
+      "file": "h264_fast_multi.mp4",
+      "durationSeconds": 10.5,
+      "videoPackets": 376,
+      "elapsedMs": 19,
+      "bytes": 8646582,
+      "matchedVideoPackets": null
+    },
+    {
+      "file": "h264_precise_multi.mp4",
+      "durationSeconds": 10.0,
+      "videoPackets": 300,
+      "elapsedMs": 1437,
+      "bytes": 10468622,
+      "matchedVideoPackets": null
+    },
+    {
+      "file": "hevc_fast_multi.mov",
+      "durationSeconds": 9.0,
+      "videoPackets": 270,
+      "elapsedMs": 19,
+      "bytes": 9241521,
+      "matchedVideoPackets": 270
+    },
+    {
+      "file": "hevc_precise_mid.mov",
+      "durationSeconds": 2.6,
+      "videoPackets": 78,
+      "elapsedMs": 1512,
+      "bytes": 4165219,
+      "matchedVideoPackets": null
+    }
+  ],
+  "checks": {
+    "focusedCheck": "pass",
+    "build": "pass",
+    "codesign": "ad hoc, runtime verified",
+    "lint": "blocked by 7 pkg/objc std.Unsafe refusals",
+    "dependencyUpdate": "unchanged",
+    "model": {
+      "tool": "Everystate 0.4.14",
+      "generated": 793,
+      "distinct": 216,
+      "pending": 0,
+      "violations": 0,
+      "negativeControlsExit12": [
+        "OwnReceipt",
+        "NoStaleCancel",
+        "AllFrames"
+      ]
+    },
+    "screenshots": [
+      "860x620",
+      "900x680",
+      "1280x800",
+      "1440x980"
+    ],
+    "interaction": "headless event tests passed, locked desktop refused clicks",
+    "wire": "no Internet sockets at one live sample, no transferred byte baseline",
+    "ci": "no workflow",
+    "postReviewSmoke": {
+      "scope": "After the shared error reset and initial-cut label adjustment, scripts/verify.sh and build-app.sh passed. Single 4K launch with 216 slots and screenshot.",
+      "ringMs": 1413,
+      "thumbMs": 429,
+      "scrubP95Ms": 94,
+      "rssMiB": 102,
+      "explicitRetry": "reproduced at src/ui_tests.blood:123, corrected in the shared reset and rechecked in 14/14"
+    },
+    "production": "blocked pending Developer ID signing and notarization",
+    "previewFailureRecovery": "Failed at src/ui_tests.blood:114 before correction. The same headless case passed after dismissal and restart.",
+    "collapsedSnap": "0-2500,3500-4600 reports the 3500 to 2000 snap, 1500 ms maximum and 1000 ms net restoration.",
+    "productionLines": {
+      "baseline": 5222,
+      "candidate": 4929,
+      "scope": "src/*.blood excluding *_tests.blood plus native/avf_bridge.{h,m}"
+    }
+  },
+  "trials": [
+    {
+      "change": "zero tolerance",
+      "before": "11492",
+      "after": "-",
+      "delta": "-",
+      "tests": "-11821",
+      "verdict": "rejected",
+      "note": "4K async AVFoundation no image at 2.175s"
+    },
+    {
+      "change": "21ms tolerance",
+      "before": "11492",
+      "after": "-",
+      "delta": "-",
+      "tests": "-11821",
+      "verdict": "rejected",
+      "note": "same missing frame"
+    },
+    {
+      "change": "limited decode retry",
+      "before": "11492",
+      "after": "1425",
+      "delta": "-10067 ms",
+      "tests": "3x216 slots",
+      "verdict": "kept",
+      "note": "RSS +3.36 MB"
+    },
+    {
+      "change": "LZ4 if smaller",
+      "before": "126",
+      "after": "103",
+      "delta": "-23 MiB point RSS",
+      "tests": "3x216 slots",
+      "verdict": "kept",
+      "note": "peak 142917632 above baseline"
+    },
+    {
+      "change": "prepare RGBA off loop",
+      "before": "858",
+      "after": "429",
+      "delta": "-429 ms",
+      "tests": "3x12",
+      "verdict": "kept",
+      "note": "RSS peak up 2.6 MB"
+    },
+    {
+      "change": "compare settings",
+      "before": "92",
+      "after": "92",
+      "delta": "0 ms scrub p95",
+      "tests": "3x20",
+      "verdict": "reverted",
+      "note": "no signal"
+    }
+  ],
+  "beforeReview": {
+    "version": "0.2.0",
+    "measurement": "Preview code at 047a75f, measured before version metadata and packaging changes. Suite includes expanded UI checks.",
+    "tests": {
+      "executed": 14,
+      "passed": 14,
+      "skipped": 0,
+      "seconds": 5.78,
+      "maxRssBytes": 754548736
+    },
+    "runs": {
+      "open_ms": [23, 38, 37],
+      "thumb12_ms": [430, 428, 429],
+      "ring24_decode_ms": [1417, 1448, 1478],
+      "scrub_p50_ms": [69, 70, 72],
+      "scrub_p95_ms": [92, 93, 92],
+      "scrub_mean_ms": [64, 63, 64],
+      "scrub_max_ms": [92, 99, 97],
+      "preview_ms": [413, 424, 421],
+      "rss_mb": [104, 102, 101],
+      "peakRssBytes": [141869056, 145899520, 143196160],
+      "peakFootprintBytes": [183108616, 182125552, 181404656]
+    }
+  }
+}

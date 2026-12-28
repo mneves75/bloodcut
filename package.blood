@@ -1,9 +1,9 @@
 Package {
     name: "bloodcut"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodcut.main"
     toolchain: "0.0.25"
-    caps: [.Fs, .Env, .Stdio, .Clock, .Scheduler]
+    caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
         Dep { name: "objc", source: .Blood, allow_ffi: true }
         Dep { name: "timeline", source: .Blood }
@@ -13,22 +13,15 @@ Package {
     ffi: Ffi {
         symbols: [
             "bc_avf_*",
-            "_Block_copy",
             "NSString",
             "NSURL",
             "AVURLAsset",
             "AVAssetImageGenerator",
-            "AVAssetExportSession",
             "stringWithUTF8String:",
             "fileURLWithPath:",
             "URLAssetWithURL:options:",
             "assetImageGeneratorWithAsset:",
             "setAppliesPreferredTrackTransform:",
-            "isReadable",
-            "isPlayable",
-            "status",
-            "exportAsynchronouslyWithCompletionHandler:",
-            "cancelExport",
         ]
         common: Link { include_dirs: ["native"] }
         macos: Link {
