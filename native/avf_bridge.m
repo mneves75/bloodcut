@@ -128,29 +128,42 @@ static size_t bc_dedup_sorted_u64(uint64_t *arr, size_t n) {
     return out;
 }
 
-static size_t bc_map_media_pts_to_track(AVAssetTrack *track, CMTime media_pts, CMTime *out_times, size_t max_out) {
-    if (!out_times || max_out == 0) return 0;
-    if (!CMTIME_IS_VALID(media_pts) || CMTIME_IS_INDEFINITE(media_pts)) return 0;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    NSArray<AVAssetTrackSegment *> *segs = track ? track.segments : nil;
-#pragma clang diagnostic pop
-    if (!segs || segs.count == 0) {
-        out_times[0] = media_pts;
-        return 1;
-    }
-    size_t n = 0;
-    for (AVAssetTrackSegment *seg in segs) {
-        if (seg.empty) continue;
-        CMTimeRange sr = seg.timeMapping.source;
-        if (CMTimeRangeContainsTime(sr, media_pts)) {
-            CMTime mapped = CMTimeMapTimeFromRangeToRange(media_pts, sr, seg.timeMapping.target);
-            if (CMTIME_IS_VALID(mapped) && !CMTIME_IS_INDEFINITE(mapped) && n < max_out) {
-                out_times[n++] = mapped;
+static uint64_t bc_cmtime_to_ns(CMTime t) {
+    if (!CMTIME_IS_VALID(t) || CMTIME_IS_INDEFINITE(t)) return 0;
+    double sec = CMTimeGetSeconds(t);
+    if (!isfinite(sec) || sec <= 0.0) return 0;
+    double ns = sec * 1000000000.0;
+    if (ns >= (double)UINT64_MAX) return UINT64_MAX;
+    return (uint64_t)llround(ns);
+}
+
+static CMTime bc_track_time(CMTime pts, AVAssetTrackSegment *segment) {
+    if (!segment) return pts;
+    if (segment.empty || !CMTimeRangeContainsTime(segment.timeMapping.source, pts)) return kCMTimeInvalid;
+    return CMTimeMapTimeFromRangeToRange(pts, segment.timeMapping.source, segment.timeMapping.target);
+}
+
+// A source sample may appear in any number of edit-list segments. Bound the
+// resulting index, not the number of mappings for an individual sample.
+static BOOL bc_index_sample(NSArray<AVAssetTrackSegment *> *segments, CMTime pts, uint64_t duration,
+                            uint64_t *keys, size_t capacity, size_t *count) {
+    if (!CMTIME_IS_NUMERIC(pts)) return YES;
+    for (NSUInteger i = 0; i < MAX(segments.count, 1u); ++i) {
+        CMTime mapped = bc_track_time(pts, segments.count ? segments[i] : nil);
+        if (!CMTIME_IS_NUMERIC(mapped)) continue;
+        uint64_t ns = bc_cmtime_to_ns(mapped);
+        if (duration && ns >= duration) continue;
+        if (*count >= capacity) {
+            qsort(keys, *count, sizeof(*keys), bc_cmp_u64);
+            *count = bc_dedup_sorted_u64(keys, *count);
+            if (*count >= capacity) {
+                if (bsearch(&ns, keys, *count, sizeof(*keys), bc_cmp_u64)) continue;
+                return NO;
             }
         }
+        keys[(*count)++] = ns;
     }
-    return n;
+    return YES;
 }
 
 static int bc_has_isobmff_ftyp(int fd) {
@@ -235,15 +248,6 @@ void *bc_avf_forbid_refs_options(void) {
     }
 }
 
-static uint64_t bc_cmtime_to_ns(CMTime t) {
-    if (!CMTIME_IS_VALID(t) || CMTIME_IS_INDEFINITE(t)) return 0;
-    double sec = CMTimeGetSeconds(t);
-    if (!isfinite(sec) || sec <= 0.0) return 0;
-    double ns = sec * 1000000000.0;
-    if (ns >= (double)UINT64_MAX) return UINT64_MAX;
-    return (uint64_t)llround(ns);
-}
-
 static CMTime bc_ns_to_cmtime(uint64_t ns, int32_t timescale) {
     int32_t ts = timescale > 0 ? timescale : 60000;
     double sec = (double)ns / 1000000000.0;
@@ -288,22 +292,16 @@ static void bc_fps_rational(float nominal_fps, uint32_t *out_num, uint32_t *out_
     *out_den = 1000u;
 }
 
-// ---------- Signal & Job Token Registries ----------
+// ---------- Export Job Registry ----------
 
 #define BC_MAX_SLOTS 64
-
-typedef struct BcSignalSlot {
-    uint64_t gen;
-    int used;
-    dispatch_semaphore_t sem;
-} BcSignalSlot;
 
 typedef struct BcJobSlot {
     uint64_t gen;
     int used;
     _Atomic int32_t cancelled;
     _Atomic uint32_t progress_permille;
-    _Atomic int32_t state; // 0 = running, 1 = ok, -1 = err
+    _Atomic int32_t state; // 0 = running, 1 = ok, negative = BC_ERR_*
     uint64_t out_bytes;
     uint64_t elapsed_ms;
     char err_msg[512];
@@ -312,76 +310,10 @@ typedef struct BcJobSlot {
 
 static pthread_mutex_t g_reg_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t g_next_gen = 1u;
-static BcSignalSlot g_signals[BC_MAX_SLOTS];
 static BcJobSlot g_jobs[BC_MAX_SLOTS];
 
 static uint64_t bc_pack_token(uint64_t gen, uint32_t slot) {
     return (gen << 8) | (uint64_t)(slot & 0xFFu);
-}
-
-uint64_t bc_avf_signal_create(void) {
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    if (!sem) return 0;
-    pthread_mutex_lock(&g_reg_mu);
-    for (uint32_t i = 0; i < BC_MAX_SLOTS; i++) {
-        if (!g_signals[i].used) {
-            uint64_t gen = g_next_gen++;
-            g_signals[i].used = 1;
-            g_signals[i].gen = gen;
-            g_signals[i].sem = sem;
-            pthread_mutex_unlock(&g_reg_mu);
-            return bc_pack_token(gen, i);
-        }
-    }
-    pthread_mutex_unlock(&g_reg_mu);
-    return 0;
-}
-
-void bc_avf_signal_fire(uint64_t token) {
-    if (token == 0) return;
-    uint32_t slot = (uint32_t)(token & 0xFFu);
-    uint64_t gen = token >> 8;
-    if (slot >= BC_MAX_SLOTS) return;
-    dispatch_semaphore_t sem = nil;
-    pthread_mutex_lock(&g_reg_mu);
-    if (g_signals[slot].used && g_signals[slot].gen == gen) {
-        sem = g_signals[slot].sem;
-    }
-    pthread_mutex_unlock(&g_reg_mu);
-    if (sem) dispatch_semaphore_signal(sem);
-}
-
-int32_t bc_avf_signal_wait(uint64_t token, uint64_t timeout_ms) {
-    if (token == 0) return BC_ERR_ARG;
-    uint32_t slot = (uint32_t)(token & 0xFFu);
-    uint64_t gen = token >> 8;
-    if (slot >= BC_MAX_SLOTS) return BC_ERR_ARG;
-    dispatch_semaphore_t sem = nil;
-    pthread_mutex_lock(&g_reg_mu);
-    if (g_signals[slot].used && g_signals[slot].gen == gen) {
-        sem = g_signals[slot].sem;
-    }
-    pthread_mutex_unlock(&g_reg_mu);
-    if (!sem) return BC_ERR_ARG;
-    dispatch_time_t dl = (timeout_ms == 0)
-        ? DISPATCH_TIME_FOREVER
-        : dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_ms * 1000000ULL));
-    long r = dispatch_semaphore_wait(sem, dl);
-    return r == 0 ? BC_OK : BC_ERR_CANCELLED;
-}
-
-void bc_avf_signal_destroy(uint64_t token) {
-    if (token == 0) return;
-    uint32_t slot = (uint32_t)(token & 0xFFu);
-    uint64_t gen = token >> 8;
-    if (slot >= BC_MAX_SLOTS) return;
-    pthread_mutex_lock(&g_reg_mu);
-    if (g_signals[slot].used && g_signals[slot].gen == gen) {
-        g_signals[slot].used = 0;
-        g_signals[slot].gen = 0;
-        g_signals[slot].sem = nil;
-    }
-    pthread_mutex_unlock(&g_reg_mu);
 }
 
 uint64_t bc_avf_job_create(void) {
@@ -459,7 +391,7 @@ uint32_t bc_avf_job_progress_permille(uint64_t token) {
     return p;
 }
 
-static void bc_job_finish(uint64_t token, int32_t ok, uint64_t out_bytes, uint64_t elapsed_ms, const uint8_t *err, size_t err_len) {
+static void bc_job_finish(uint64_t token, int32_t result, uint64_t out_bytes, uint64_t elapsed_ms, const uint8_t *err, size_t err_len) {
     if (token == 0) return;
     uint32_t slot = (uint32_t)(token & 0xFFu);
     uint64_t gen = token >> 8;
@@ -472,7 +404,7 @@ static void bc_job_finish(uint64_t token, int32_t ok, uint64_t out_bytes, uint64
         size_t n = err_len < sizeof(g_jobs[slot].err_msg) - 1 ? err_len : sizeof(g_jobs[slot].err_msg) - 1;
         if (err && n > 0) memcpy(g_jobs[slot].err_msg, err, n);
         g_jobs[slot].err_msg[n] = '\0';
-        atomic_store(&g_jobs[slot].state, ok ? 1 : -1);
+        atomic_store(&g_jobs[slot].state, result == BC_OK ? 1 : result);
         sem = g_jobs[slot].done_sem;
     }
     pthread_mutex_unlock(&g_reg_mu);
@@ -708,33 +640,18 @@ int32_t bc_avf_scan_keyframes(
             }
             AVAssetTrack *vtrack = video_tracks[0];
             size_t count = 0;
-            BOOL compacted = NO;
-            CMTime mapped_pts[16];
-
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            NSArray<AVAssetTrackSegment *> *segments = vtrack.segments;
+#pragma clang diagnostic pop
+            const char *overflow = "keyframe index exceeded limit; cannot safely snap Fast Copy boundaries";
             AVSampleCursor *cur = [vtrack makeSampleCursorAtFirstSampleInDecodeOrder];
             if (cur) {
                 do {
-                    if (cur.currentSampleSyncInfo.sampleIsFullSync) {
-                        size_t mn = bc_map_media_pts_to_track(vtrack, cur.presentationTimeStamp, mapped_pts, 16);
-                        for (size_t m = 0; m < mn; m++) {
-                            uint64_t ns = bc_cmtime_to_ns(mapped_pts[m]);
-                            if (duration_ns == 0 || ns < duration_ns) {
-                                if (count >= max_count) {
-                                    qsort(out_ns, count, sizeof(uint64_t), bc_cmp_u64);
-                                    count = bc_dedup_sorted_u64(out_ns, count);
-                                    compacted = YES;
-                                    if (count >= max_count) {
-                                        if (bsearch(&ns, out_ns, count, sizeof(uint64_t), bc_cmp_u64) != NULL) {
-                                            continue;
-                                        }
-                                        bc_set_err(err_buf, err_cap, err_len, "keyframe index exceeded limit; cannot safely snap Fast Copy boundaries");
-                                        return BC_ERR_OVERFLOW;
-                                    }
-                                }
-                                out_ns[count++] = ns;
-                                compacted = NO;
-                            }
-                        }
+                    if (cur.currentSampleSyncInfo.sampleIsFullSync &&
+                        !bc_index_sample(segments, cur.presentationTimeStamp, duration_ns, out_ns, max_count, &count)) {
+                        bc_set_err(err_buf, err_cap, err_len, overflow);
+                        return BC_ERR_OVERFLOW;
                     }
                 } while ([cur stepInDecodeOrderByCount:1] == 1);
             } else {
@@ -772,31 +689,14 @@ int32_t bc_avf_scan_keyframes(
                             is_sync = NO;
                         }
                     }
-                    if (is_sync) {
-                        size_t mn = bc_map_media_pts_to_track(vtrack, CMSampleBufferGetPresentationTimeStamp(sb), mapped_pts, 16);
-                        for (size_t m = 0; m < mn; m++) {
-                            uint64_t ns = bc_cmtime_to_ns(mapped_pts[m]);
-                            if (duration_ns == 0 || ns < duration_ns) {
-                                if (count >= max_count) {
-                                    qsort(out_ns, count, sizeof(uint64_t), bc_cmp_u64);
-                                    count = bc_dedup_sorted_u64(out_ns, count);
-                                    compacted = YES;
-                                    if (count >= max_count) {
-                                        if (bsearch(&ns, out_ns, count, sizeof(uint64_t), bc_cmp_u64) != NULL) {
-                                            continue;
-                                        }
-                                        CFRelease(sb);
-                                        [reader cancelReading];
-                                        bc_set_err(err_buf, err_cap, err_len, "keyframe index exceeded limit; cannot safely snap Fast Copy boundaries");
-                                        return BC_ERR_OVERFLOW;
-                                    }
-                                }
-                                out_ns[count++] = ns;
-                                compacted = NO;
-                            }
-                        }
-                    }
+                    BOOL ok = !is_sync || bc_index_sample(segments, CMSampleBufferGetPresentationTimeStamp(sb),
+                                                         duration_ns, out_ns, max_count, &count);
                     CFRelease(sb);
+                    if (!ok) {
+                        [reader cancelReading];
+                        bc_set_err(err_buf, err_cap, err_len, overflow);
+                        return BC_ERR_OVERFLOW;
+                    }
                 }
                 if (reader.status == AVAssetReaderStatusReading) [reader cancelReading];
                 if (reader.status == AVAssetReaderStatusFailed) {
@@ -804,7 +704,6 @@ int32_t bc_avf_scan_keyframes(
                     return BC_ERR_CORRUPT;
                 }
             }
-            (void)compacted;
             if (count > 1) {
                 qsort(out_ns, count, sizeof(uint64_t), bc_cmp_u64);
                 count = bc_dedup_sorted_u64(out_ns, count);
@@ -888,15 +787,23 @@ int32_t bc_avf_detect_silences(
             uint8_t *copy_buf = NULL;
             size_t copy_cap = 0;
             const size_t max_buf_bytes = 16u * 1024u * 1024u;
-            CMTime mapped_pts[4];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            NSArray<AVAssetTrackSegment *> *segments = audio_tracks[0].segments;
+#pragma clang diagnostic pop
 
             @try {
                 while (reader.status == AVAssetReaderStatusReading && found < max_ranges) {
                     CMSampleBufferRef sb = [out copyNextSampleBuffer];
                     if (!sb) break;
-                    size_t mn = bc_map_media_pts_to_track(audio_tracks[0], CMSampleBufferGetPresentationTimeStamp(sb), mapped_pts, 4);
-                    if (mn > 0) {
-                        uint64_t buf_ns = bc_cmtime_to_ns(mapped_pts[0]);
+                    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sb);
+                    CMTime mapped = pts;
+                    for (AVAssetTrackSegment *segment in segments) {
+                        mapped = bc_track_time(pts, segment);
+                        if (CMTIME_IS_NUMERIC(mapped)) break;
+                    }
+                    if (CMTIME_IS_NUMERIC(mapped)) {
+                        uint64_t buf_ns = bc_cmtime_to_ns(mapped);
                         if (!have_pts) {
                             cur_ns = buf_ns;
                             have_pts = 1;
@@ -1895,7 +1802,7 @@ int32_t bc_avf_start_export_async(
             }
             uint64_t elapsed_ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC) - t0_ns) / 1000000ULL;
             if (rc == BC_OK) bc_job_set_progress(job_token, 1000u);
-            bc_job_finish(job_token, rc == BC_OK, out_bytes, elapsed_ms, ebuf, elen);
+            bc_job_finish(job_token, rc, out_bytes, elapsed_ms, ebuf, elen);
             free(rcopy);
         }
     });

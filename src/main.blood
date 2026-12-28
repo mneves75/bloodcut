@@ -225,7 +225,7 @@ priv fn run_probe(path: str) -> u8 needs {
 }
 
 priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrite: bool) -> u8 needs {
-    std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc, objc.BlockRuntime
+    std.sys.Stdio, AvfObjc, AvfShim, objc.AutoreleasePool, objc.ObjcArc
 } {
     if validate_export_target(src, dst) is .Err(msg) {
         std.sys.Stdio.eprintln("ERROR target: ${msg}")
@@ -440,7 +440,6 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
     AvfShim,
     objc.AutoreleasePool,
     objc.ObjcArc,
-    objc.BlockRuntime,
     ui.WindowHost,
     ui.desktop.Host
 } {
@@ -751,10 +750,8 @@ pub fn main() -> u8 {
         objc.Runtime,
         objc.TryRuntime,
         objc.ArcRuntime,
-        objc.BlockSys,
         objc.DarwinAutoreleasePool,
         objc.DarwinArc,
-        objc.DarwinBlockRuntime,
     } {
         let args = std.os.args()
         if args.len() >= 2u64 && args[0] == "--probe" {

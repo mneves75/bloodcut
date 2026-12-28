@@ -143,12 +143,6 @@ void *bc_avf_prepare_fast_copy_session(
     size_t *err_len
 );
 
-// Export-completion semaphore registry for Blood @objc_block("once").
-uint64_t bc_avf_signal_create(void);
-void bc_avf_signal_fire(uint64_t token);
-int32_t bc_avf_signal_wait(uint64_t token, uint64_t timeout_ms);
-void bc_avf_signal_destroy(uint64_t token);
-
 int32_t bc_avf_session_error(
     const void *av_export_session,
     uint8_t *err_buf,
@@ -194,7 +188,7 @@ int32_t bc_avf_start_export_async(
     uint64_t expected_dst_dev,
     uint64_t expected_dst_ino
 );
-// Returns 0 = running, 1 = done (succeeded), -1 = done (failed/cancelled).
+// Returns 0 = running, 1 = done (succeeded), negative = BC_ERR_*.
 int32_t bc_avf_job_poll(
     uint64_t token,
     uint64_t *out_bytes,

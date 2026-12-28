@@ -5,42 +5,22 @@ export PATH="$HOME/.blood/bin:$PATH"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP="$ROOT/out/BloodCut.app/Contents/MacOS/BloodCut"
 FIX="$ROOT/.scratch/fixtures"
-OUT="$ROOT/.scratch/bench"
-mkdir -p "$FIX" "$OUT"
-
-if [ ! -x "$APP" ]; then
-  "$ROOT/scripts/build-app.sh"
-fi
-
-if [ ! -f "$FIX/sample_1080p_h264.mp4" ]; then
-  ffmpeg -y -v warning \
-    -f lavfi -i "testsrc2=size=1920x1080:rate=30:duration=12" \
-    -f lavfi -i "aevalsrc='0.35*sin(2*PI*440*t)*(1-between(t,2.5,4.5))*(1-between(t,7.5,9.0))':s=48000:d=12" \
-    -c:v libx264 -preset fast -crf 23 -pix_fmt yuv420p \
-    -g 60 -keyint_min 60 -sc_threshold 0 \
-    -c:a aac_at -b:a 128k -movflags +faststart \
-    "$FIX/sample_1080p_h264.mp4"
-fi
-if [ ! -f "$FIX/sample_4k_hevc.mov" ]; then
-  ffmpeg -y -v warning \
-    -f lavfi -i "testsrc2=size=3840x2160:rate=30:duration=10" \
-    -f lavfi -i "aevalsrc='0.35*sin(2*PI*523.25*t)*(1-between(t,3.0,5.0))':s=48000:d=10" \
-    -c:v hevc_videotoolbox -b:v 8M -tag:v hvc1 -pix_fmt yuv420p \
-    -g 60 -keyint_min 60 -c:a aac_at -b:a 128k -f mov \
-    "$FIX/sample_4k_hevc.mov"
-fi
+cd "$ROOT"
+"$ROOT/scripts/fixtures.sh" --full
+"$ROOT/scripts/build-app.sh"
+OUT="$(mktemp -d "$ROOT/.scratch/bench.XXXXXX")"
+echo "Benchmark output: $OUT"
 
 echo "=== PROBE ==="
 "$APP" --probe "$FIX/sample_1080p_h264.mp4"
 "$APP" --probe "$FIX/sample_4k_hevc.mov"
 
 echo "=== VISIBLE RETINA BENCHMARKS ==="
-"$APP" --benchmark "$FIX/sample_4k_hevc.mov" --width 1280 --height 800 --cuts 4 --frames 48 --screenshot "$ROOT/.scratch/verify-desktop.png"
+"$APP" --benchmark "$FIX/sample_4k_hevc.mov" --width 1280 --height 800 --cuts 4 --frames 48 --screenshot "$OUT/verify-desktop.png"
 "$APP" --benchmark "$FIX/sample_4k_hevc.mov" --width 1280 --height 800 --cuts 9 --frames 48
-"$APP" --benchmark "$FIX/sample_1080p_h264.mp4" --width 900 --height 680 --cuts 4 --frames 24 --screenshot "$ROOT/.scratch/verify-compact.png"
+"$APP" --benchmark "$FIX/sample_1080p_h264.mp4" --width 900 --height 680 --cuts 4 --frames 24 --screenshot "$OUT/verify-compact.png"
 
 echo "=== DUAL EXPORTS & PACKET PROOF ==="
-rm -f "$OUT"/*.mp4 "$OUT"/*.mov
 "$APP" --export-fast "$FIX/sample_1080p_h264.mp4" "$OUT/h264_fast_mid.mp4" 700-3300
 "$APP" --export-precise "$FIX/sample_1080p_h264.mp4" "$OUT/h264_precise_mid.mp4" 700-3300
 "$APP" --export-fast "$FIX/sample_1080p_h264.mp4" "$OUT/h264_fast_multi.mp4" 0-2500,4500-12000
@@ -61,9 +41,7 @@ done
 
 echo "--- FIFO non-blocking refusal smoke ---"
 FIFO="$OUT/test_fifo.mp4"
-rm -f "$FIFO"
 mkfifo "$FIFO"
-fifo_rc=0
 python3 - "$APP" "$FIFO" <<'PY'
 import subprocess, sys
 app, fifo = sys.argv[1], sys.argv[2]
@@ -71,16 +49,48 @@ p = subprocess.run([app, "--probe", fifo], capture_output=True, text=True, timeo
 assert p.returncode == 2, f"expected rc=2 for FIFO, got {p.returncode}: {p.stderr}"
 print(f"fifo_refused_rc={p.returncode}")
 PY
-rm -f "$FIFO"
 
 echo "--- Strict probe, duration, keyframe-start, and packet MD5 verification ---"
 python3 - "$APP" "$FIX" "$OUT" <<'PY'
 import json, subprocess, sys
 
-app, fix, out = sys.argv[1], sys.argv[2], sys.argv[3]
+app, fix, out = sys.argv[1:]
+from pathlib import Path
+
+source = Path(fix) / "sample_1080p_h264.mp4"
+target = Path(out) / "invalid.mp4"
+for mode in ["--export-fast", "--export-precise"]:
+    for invalid in ["bad-1000", "0-1000,bad", "0-1000,", "0-0", "2000-3000,100-500",
+                    "0-1500,1000-2000", "0-18446744073709551615"]:
+        result = subprocess.run([app, mode, source, target, invalid], capture_output=True)
+        assert result.returncode == 2 and not target.exists(), (mode, invalid, result)
+    for link in ["symlink", "hardlink"]:
+        alias = Path(out) / f"{mode}-{link}.mp4"
+        if link == "symlink":
+            alias.symlink_to(source)
+        else:
+            alias.hardlink_to(source)
+        result = subprocess.run([app, mode, source, alias, "0-1000", "--overwrite"], capture_output=True)
+        assert result.returncode == 2 and alias.samefile(source), (mode, link, result)
+        alias.unlink()
+
+# A split with no gap is observationally equivalent to one continuous request.
+for split in [1, 700, 1999]:
+    dest = Path(out) / f"split-{split}.mp4"
+    receipt = subprocess.check_output([app, "--export-fast", source, dest, f"0-{split},{split}-2000"], text=True)
+    assert "max_snap_ms=0 cuts_collapsed=0 restored_ms=0" in receipt, receipt
+print("verified malformed ranges, source aliases and continuous splits")
 
 probe_h264 = subprocess.check_output([app, "--probe", f"{fix}/sample_1080p_h264.mp4"], text=True)
-assert "KF_MS: 0 2000 4000 6000 8000 10000\n" in probe_h264, f"bad H.264 KF_MS: {probe_h264}"
+keys = [int(k) for k in next(line for line in probe_h264.splitlines() if line.startswith("KF_MS:")).split()[1:]]
+assert keys == list(range(0, 12000, 2000)), probe_h264
+for key in keys:
+    for offset in [0, 1, 700, 1800]:
+        start = key + offset
+        receipt = subprocess.check_output([app, "--export-fast", source, target, f"{start}-{start+100}"], text=True)
+        assert f"snapped_ms={key}.." in receipt and f"restored_ms={offset} " in receipt, receipt
+        target.unlink()
+assert not list(Path(out).glob(".bloodcut-tmp-*")), "leaked export staging directory"
 
 def probe_info(path):
     raw = subprocess.check_output([
