@@ -284,6 +284,7 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
     let lbl_st = v.style(ui.Style { color: .Some(c_text()), font: mono_font(12.0) })
     let muted_st = v.style(ui.Style { color: .Some(c_muted()), font: mono_font(11.0) })
     let cuts = s.plan.proposed_cut_indices()
+    let spans = s.plan.preview_ranges(s.mode, s.media)
     let total = cuts.len()
     let pages = cut_page_count(total, s.page_size)
     let preview_active = s.is_preview_active()
@@ -337,7 +338,7 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                     if local_ix >= shown { continue }
                     let global_ix = start_ix + local_ix
                     let seg = s.plan.segments[cuts[global_ix]]
-                    let sample = splice_preview_sample(s.plan, global_ix, s.splice_phase_ms, s.mode, s.media)
+                    let sample = sample_splice(s.plan, cuts[global_ix], s.splice_phase_ms, s.mode, s.media, spans.view_of())
                     let card_id = v.scope_id().child("cut_${local_ix}")
                     let hot = v.hover_within(card_id)
                     let flash = preview_active && s.preview_ready && sample.splice_flash
@@ -518,7 +519,7 @@ priv fn draw_footer(s: StudioState, mut v: ui.View<AppMsg>) {
             v.spacer("ft_sp", .Fill, .Fixed(1.0))
             v.text("ft_status", s.status_msg, txt_st)
         } else {
-            v.text("ft_idle", "BloodCut v0.1.0 · Blood 0.0.25 + AVFoundation · local-file-only", txt_st)
+            v.text("ft_idle", "BloodCut v0.2.0 · Blood 0.0.25 + AVFoundation · local-file-only", txt_st)
         }
     }
 }

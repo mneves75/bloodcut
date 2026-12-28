@@ -92,9 +92,10 @@ priv fn upload_thumbs(page: objc.Retained<objc.AnyObj>, mut sh: ui.Window, mut s
     true
 }
 
-priv fn decode_main_frame(sess: MediaSession, mut sh: ui.Window, s: StudioState) needs { AvfShim, ui.WindowHost } {
-    let f = sess.decode_frame(s.playhead_ns, !s.playing, 960u32, 540u32, PIXEL_BGRA8) catch { _ => return }
-    let _ = sh.upload_external(s.main_slot, f.pixels.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
+priv fn decode_main_frame(sess: MediaSession, mut sh: ui.Window, s: StudioState) -> bool needs { AvfShim, ui.WindowHost } {
+    let time = std.num.min<u64>(s.playhead_ns, std.u64.saturating_sub(s.media.duration_ns, 1000000u64))
+    let f = sess.decode_frame(time, !s.playing, 960u32, 540u32, PIXEL_BGRA8) catch { _ => return false }
+    sh.upload_external(s.main_slot, f.pixels.view_of(), f.width.to_u64(), f.height.to_u64(), ui.PixelOrder.Bgra8)
 }
 
 priv fn release_page(mut pages: Vec<objc.Retained<objc.AnyObj>>) needs { objc.ObjcArc } {
@@ -107,10 +108,12 @@ priv fn release_page(mut pages: Vec<objc.Retained<objc.AnyObj>>) needs { objc.Ob
 priv fn start_previews(sess: MediaSession, s: StudioState) -> Option<objc.Retained<objc.AnyObj>> needs { AvfShim } {
     let times: Vec<u64> = []
     let start_ix = s.cut_page * s.page_size
+    let cuts = s.plan.proposed_cut_indices()
+    let spans = s.plan.preview_ranges(s.mode, s.media)
     for i in 0..visible_cut_count(s) {
         for k in 0..SPLICE_FRAMES {
             let ms = (k * SPLICE_WINDOW_MS + SPLICE_FRAMES - 1u64) / SPLICE_FRAMES
-            let sp = splice_preview_sample(s.plan, start_ix + i, ms, s.mode, s.media)
+            let sp = sample_splice(s.plan, cuts[start_ix + i], ms, s.mode, s.media, spans.view_of())
             if !sp.valid { return .None }
             times.push(std.num.min<u64>(sp.source_ns, std.u64.saturating_sub(s.media.duration_ns, 1000000u64)))
         }
@@ -130,8 +133,9 @@ priv fn upload_previews(mut sh: ui.Window, s: StudioState, page: objc.Retained<o
         }
         if rc == 1i32 {
             let size = width.to_u64() * height.to_u64() * 4u64
-            let _ = sh.upload_external(s.cut_slots[i], pixels.view_of()[0..size], width.to_u64(), height.to_u64(), ui.PixelOrder.Bgra8)
-            uploaded += 1u64
+            if sh.upload_external(s.cut_slots[i], pixels.view_of()[0..size], width.to_u64(), height.to_u64(), ui.PixelOrder.Bgra8) {
+                uploaded += 1u64
+            }
         }
     }
     uploaded
@@ -170,7 +174,7 @@ priv fn try_load_media(
                 .Some(page) => thumbnails.push_linear(move page)
                 .None => { state.error_msg = "Could not start timeline previews." }
             }
-            decode_main_frame(active, mut sh, state)
+            if !decode_main_frame(active, mut sh, state) { state.error_msg = "Could not display this frame." }
             state.want_decode_main = false
         }
         scene.invalidate()
@@ -369,7 +373,8 @@ priv fn run_bench(
     state.fit_deck(win_w, win_h)
     // Populate proposed cuts for realistic simultaneous hover-to-preview benchmarking.
     let dur = state.media.duration_ns
-    let cuts_to_make = std.num.max<u64>(num_cuts, 1u64)
+    if num_cuts == 0u64 || num_cuts > 1024u64 || preview_frames == 0u64 { return 2u8 }
+    let cuts_to_make = num_cuts
     let span = dur / (cuts_to_make * 2u64 + 1u64)
     let proposals: Vec<BcRangeNs> = []
     for i in 0..cuts_to_make {
@@ -400,7 +405,7 @@ priv fn run_bench(
     for i in 0..20u64 {
         let t0 = std.perf.now_ns()
         state.playhead_ns = (dur * ((i * 7u64) % 20u64)) / 20u64
-        decode_main_frame(sess, mut sh, state)
+        if !decode_main_frame(sess, mut sh, state) { return 5u8 }
         scene.invalidate()
         let kind = scene.step_host_with(state, mut sh, draw_studio)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -431,7 +436,7 @@ priv fn run_bench(
 
     // Drive simultaneous hover-to-preview upload+present loop.
     let t_prev0 = std.perf.now_ns()
-    let pframes = std.num.max<u64>(preview_frames, 1u64)
+    let pframes = preview_frames
     for fr in 0..pframes {
         state.splice_phase_ms = ((fr % SPLICE_FRAMES) * SPLICE_WINDOW_MS + SPLICE_FRAMES - 1u64) / SPLICE_FRAMES
         if upload_previews(mut sh, state, page, mut pixels) != shown { return 5u8 }
@@ -453,7 +458,7 @@ priv fn run_bench(
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
         }
-        let _ = sh.screenshot(shot_path)
+        if !sh.screenshot(shot_path) { return 5u8 }
     }
 
     release_old_thumbs(mut sh, mut state)
@@ -519,7 +524,6 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         if state.playing || state.is_preview_active() {
             let c = ui.Cmds.new<AppMsg>()
             let _ = update_studio(mut state, .Tick { now_ns: std.perf.now_ns() }, move c)
-            scene.invalidate()
         }
 
         // 4. Service side-effect intents raised by `update_studio`.
@@ -695,19 +699,16 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                         })
                         state.status_msg = "Exported in ${elapsed_ms}ms"
                     }
+                } else if pst == BC_ERR_CANCELLED {
+                    state.status_msg = "Export cancelled"
                 } else {
-                    let n = std.num.min<u64>(err_len, ERR_BUF_BYTES)
-                    state.error_msg = if n > 0u64 {
-                        std.text.from_utf8_slice(err_buf.view_of()[0..n]) catch { _ => "Export failed" }
-                    } else {
-                        "Export failed"
-                    }
+                    state.error_msg = err_text(err_buf.view_of(), err_len)
                 }
                 scene.invalidate()
             }
         }
 
-        // 6. Decode main preview frame & active cut page rings (24 fps) lazily.
+        // Harvest completed batches only on the window thread.
         if thumbnails.len_linear() > 0u64 {
             let page = thumbnails.view_linear()[0]
             let status = objc.with_id(page) { id => AvfShim.preview_status(id, 0i32) }
@@ -723,7 +724,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
             state.want_decode_main = false
             if sess_vec.len_linear() > 0u64 {
                 let active = sess_vec.view_linear()[0]
-                decode_main_frame(active, mut sh, state)
+                if !decode_main_frame(active, mut sh, state) { state.error_msg = "Could not display this frame." }
                 scene.invalidate()
             }
         }
@@ -796,16 +797,13 @@ pub fn main() -> u8 {
         objc.DarwinArc,
     } {
         let args = std.os.args()
-        if args.len() >= 2u64 && args[0] == "--probe" {
+        if args.len() == 2u64 && args[0] == "--probe" {
             return run_probe(args[1])
         }
-        if args.len() >= 4u64 && args[0] == "--export-fast" {
-            let ov = args.len() >= 5u64 && args[4] == "--overwrite"
-            return run_export_cli(args[1], args[2], args[3], true, ov)
-        }
-        if args.len() >= 4u64 && args[0] == "--export-precise" {
-            let ov = args.len() >= 5u64 && args[4] == "--overwrite"
-            return run_export_cli(args[1], args[2], args[3], false, ov)
+        if args.len() >= 4u64 && (args[0] == "--export-fast" || args[0] == "--export-precise") {
+            let ov = args.len() == 5u64 && args[4] == "--overwrite"
+            if args.len() != 4u64 && !ov { return 2u8 }
+            return run_export_cli(args[1], args[2], args[3], args[0] == "--export-fast", ov)
         }
         if args.len() >= 2u64 && args[0] == "--benchmark" {
             let shot = ""
@@ -820,9 +818,15 @@ pub fn main() -> u8 {
                 else if args[i] == "--height" { h = parse_u64_arg(args[i + 1u64]).to_f32() }
                 else if args[i] == "--cuts" { cuts = parse_u64_arg(args[i + 1u64]) }
                 else if args[i] == "--frames" { frames = parse_u64_arg(args[i + 1u64]) }
+                else { return 2u8 }
                 i += 2u64
             }
+            if i != args.len() || w < 860.0 || h < 620.0 || w > 8192.0 || h > 8192.0 { return 2u8 }
             return run_bench(args[1], shot, w, h, cuts, frames)
+        }
+        if args.len() > 1u64 || (args.len() == 1u64 && args[0].starts_with("--")) {
+            std.sys.Stdio.eprintln("Invalid arguments. Use --probe, --export-fast, --export-precise or --benchmark with a local file.")
+            return 2u8
         }
         let initial = if args.len() >= 1u64 { args[0].clone() } else { "" }
         run_live_app(initial)

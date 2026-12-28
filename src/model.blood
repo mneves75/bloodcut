@@ -467,7 +467,16 @@ pub fn splice_preview_sample(
             cut_start_ns: 0u64, cut_end_ns: 0u64, segment_idx: 0u64,
         }
     }
-    let seg_ix = indices[cut_idx]
+    let spans = p.preview_ranges(mode, m)
+    sample_splice(p, indices[cut_idx], phase_ms, mode, m, spans.view_of())
+}
+
+pub fn CutPlan.preview_ranges(p: CutPlan, mode: ExportMode, m: MediaMeta) -> Vec<ResolvedRange> {
+    if mode is .PreciseExport { return [] }
+    p.resolve_fast_copy(m.keyframes_ns.view_of()).ranges
+}
+
+pub fn sample_splice(p: CutPlan, seg_ix: u64, phase_ms: u64, mode: ExportMode, m: MediaMeta, spans: [ResolvedRange]) -> SpliceSample {
     let seg = p.segments[seg_ix]
     let dur = m.duration_ns
     let wrapped_ms = phase_ms % SPLICE_WINDOW_MS
@@ -479,8 +488,7 @@ pub fn splice_preview_sample(
     let post_resume_eff = post_resume_req
     let collapsed_fast = false
     if mode is .FastCopy {
-        let fp = p.resolve_fast_copy(m.keyframes_ns.view_of())
-        for r in fp.ranges {
+        for r in spans {
             if r.start_ns <= seg.start_ns && r.end_ns >= seg.end_ns {
                 collapsed_fast = true
                 break
@@ -503,7 +511,7 @@ pub fn splice_preview_sample(
             }
         }
         let matched = false
-        for r in fp.ranges {
+        for r in spans {
             if r.req_start_ns >= post_resume_req {
                 post_resume_eff = r.start_ns
                 matched = true

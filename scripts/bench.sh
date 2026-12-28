@@ -20,6 +20,9 @@ echo "=== VISIBLE RETINA BENCHMARKS ==="
 "$APP" --benchmark "$FIX/sample_4k_hevc.mov" --width 1280 --height 800 --cuts 9 --frames 48
 "$APP" --benchmark "$FIX/sample_1080p_h264.mp4" --width 900 --height 680 --cuts 4 --frames 24 --screenshot "$OUT/verify-compact.png"
 
+test -s "$OUT/verify-desktop.png"
+test -s "$OUT/verify-compact.png"
+
 echo "=== DUAL EXPORTS & PACKET PROOF ==="
 "$APP" --export-fast "$FIX/sample_1080p_h264.mp4" "$OUT/h264_fast_mid.mp4" 700-3300
 "$APP" --export-precise "$FIX/sample_1080p_h264.mp4" "$OUT/h264_precise_mid.mp4" 700-3300
@@ -42,7 +45,7 @@ done
 echo "--- FIFO non-blocking refusal smoke ---"
 FIFO="$OUT/test_fifo.mp4"
 mkfifo "$FIFO"
-python3 - "$APP" "$FIFO" <<'PY'
+python3 -I - "$APP" "$FIFO" <<'PY'
 import subprocess, sys
 app, fifo = sys.argv[1], sys.argv[2]
 p = subprocess.run([app, "--probe", fifo], capture_output=True, text=True, timeout=3)
@@ -51,11 +54,11 @@ print(f"fifo_refused_rc={p.returncode}")
 PY
 
 echo "--- Strict probe, duration, keyframe-start, and packet MD5 verification ---"
-python3 - "$APP" "$FIX" "$OUT" <<'PY'
-import json, subprocess, sys
+python3 -I - "$APP" "$FIX" "$OUT" <<'PY'
+import json, os, subprocess, sys
+from pathlib import Path
 
 app, fix, out = sys.argv[1:]
-from pathlib import Path
 
 source = Path(fix) / "sample_1080p_h264.mp4"
 target = Path(out) / "invalid.mp4"
@@ -69,7 +72,7 @@ for mode in ["--export-fast", "--export-precise"]:
         if link == "symlink":
             alias.symlink_to(source)
         else:
-            alias.hardlink_to(source)
+            os.link(source, alias)
         result = subprocess.run([app, mode, source, alias, "0-1000", "--overwrite"], capture_output=True)
         assert result.returncode == 2 and alias.samefile(source), (mode, link, result)
         alias.unlink()
