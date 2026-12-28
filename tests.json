@@ -1,0 +1,14 @@
+{
+  "baseline": {
+    "commit": "ce0f5106c6afc69ca92c9bbda82d0aeaba62bb32",
+    "fixtures": "synthetic 1080p AVC and 4K HEVC, mono AAC, 30 fps",
+    "tests": {"executed":14, "passed":14, "seconds":6.75},
+    "exports":6,
+    "benchmark": {"cuts":9, "framesPerCut":24, "width":1280, "height":800, "previewFrames":48},
+    "ringMs":[12429,11396,11492],
+    "peakRssBytes":[140656640,139919360,137969664],
+    "thumbMs":[864,692,879],
+    "scrubP95Ms":[94,80,91],
+    "previewMs":[402,406,396]
+  }
+}
