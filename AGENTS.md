@@ -6,12 +6,12 @@ Native macOS video clipper written in Blood (`0.0.25`) using `pkg/objc`, `pkg/ti
 
 Prefix shell commands using Blood with `export PATH="$HOME/.blood/bin:$PATH"`.
 
-- **Tests:** `blood test`
+- **Verification** — `./scripts/verify.sh` runs the focused check, prepares synthetic fixtures, runs Blood tests and checks the [Studio model](docs/model/README.md) with Everystate. For tests alone run `./scripts/fixtures.sh && blood test`. Missing fixtures must fail the run.
 - **Focused check:** `blood check src/model.blood src/objc_avf.blood src/ui_state.blood src/ui_view.blood src/main.blood`
   (Note: per `pkg/objc` v0.0.25 README, external packages hit `std.Unsafe` refusals on 7 unused helpers in `class_builder.blood` under bare `blood check`; check BloodCut source files directly plus `blood test` and `blood build`.)
-- **Lint:** `blood lint`
+- **Lint** — `blood lint` also encounters the seven upstream refusals in Blood 0.0.25. Record the failure and run the focused check.
 - **Build app bundle:** `./scripts/build-app.sh`
-- **Reproducible benchmark:** `./scripts/bench.sh`
+- **Reproducible benchmark** — `./scripts/bench.sh` rebuilds the signed bundle and verifies synthetic video exports. Requires a graphical macOS session, ffmpeg, ffprobe and Python 3. Keep timing inputs fixed and record failures and peak memory alongside improvements.
 
 ## Hard Invariants
 

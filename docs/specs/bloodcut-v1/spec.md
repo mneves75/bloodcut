@@ -1,7 +1,7 @@
 # BloodCut v1 Specification (v2 — Post-Council)
 
 **Tier:** Feature — new behavior (sized: `to-spec` → `to-tickets` → `implement`).
-**Status:** ready-for-agent (autonomous mode; council Plan Mode Round 1 complete).
+**Status** — Historical v1 design. The [current implementation](../../../README.md) uses GCD for export jobs and AVFoundation callbacks for thumbnail and preview pages. Page capacity follows the window size up to 12 cards. Main-frame seeks, probing and pause detection remain synchronous. See the [state model](../../model/README.md) and [measurements](../../../tests.json) for verified scope.
 
 ## Explicit Autonomous Assumptions
 
