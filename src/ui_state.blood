@@ -1,0 +1,365 @@
+namespace bloodcut
+
+pub const THUMB_COUNT: u64 = 12u64
+pub const MAIN_STAGE_SLOT: u32 = 1u32
+pub const FIRST_CUT_SLOT: u32 = 2u32
+
+@derive(Copy, Eq, Show)
+pub enum AppMsg {
+    Noop
+    OpenDialog
+    PastePath
+    AutoPauses
+    SplitAtPlayhead
+    ToggleCurrentSegment
+    SetIn
+    SetOut
+    Undo
+    Redo
+    SetMode { mode: ExportMode }
+    StartExport
+    CancelExport
+    RevealLastExport
+    DismissError
+    DismissReceipt
+    TogglePlay
+    StepFrame { delta: i64 }
+    StepKeyframe { forward: bool }
+    ScrubPermille { permille: u64 }
+    TogglePreviewAll
+    SelectCut { cut_idx: u64 }
+    ToggleCutKeep { cut_idx: u64 }
+    HoverCut { cut_idx: Option<u64> }
+    PrevCutPage
+    NextCutPage
+    Tick { now_ns: u64 }
+    Quit
+}
+
+@derive(Eq, Show)
+pub struct ExportReceipt {
+    pub path: str
+    pub mode: ExportMode
+    pub elapsed_ms: u64
+    pub output_bytes: u64
+    pub source_bytes: u64
+    pub output_dur_ns: u64
+    pub max_snap_delta_ns: u64
+    pub cuts_collapsed: u64
+    pub total_restored_ns: u64
+    pub extra_audio_tracks_dropped: u32
+    pub hdr_downconverted: bool
+}
+
+pub struct StudioState {
+    pub has_media: bool = false
+    pub media: MediaMeta
+    pub plan: CutPlan
+    pub mode: ExportMode = .FastCopy
+    pub playhead_ns: u64 = 0u64
+    pub playing: bool = false
+    pub preview_all: bool = false
+    pub hovered_cut: Option<u64> = .None
+    pub cut_page: u64 = 0u64
+    pub splice_phase_ms: u64 = 0u64
+    pub last_tick_ns: u64 = 0u64
+    pub last_scrub_ns: u64 = 0u64
+    pub loading: bool = false
+    pub loading_msg: str = ""
+    pub exporting: bool = false
+    pub export_permille: u32 = 0u32
+    pub error_msg: str = ""
+    pub status_msg: str = ""
+    pub receipt: Option<ExportReceipt> = .None
+    pub thumbs: [ui.ImageId; 12]
+    pub main_slot: ui.ExternalSlot
+    pub cut_slots: [ui.ExternalSlot; 12]
+    pub want_open_dialog: bool = false
+    pub want_paste_path: bool = false
+    pub want_auto_pauses: bool = false
+    pub want_export_dialog: bool = false
+    pub want_cancel_export: bool = false
+    pub want_reveal_path: str = ""
+    pub want_haptic: bool = false
+    pub want_decode_main: bool = false
+    pub want_decode_page: bool = false
+    pub decode_page_gen: u64 = 0u64
+}
+
+pub fn empty_media_meta() -> MediaMeta {
+    MediaMeta {
+        path: "",
+        duration_ns: 0u64,
+        file_size_bytes: 0u64,
+        width: 0u32,
+        height: 0u32,
+        codec: CODEC_UNKNOWN,
+        container: CONTAINER_UNKNOWN,
+        fps_num: 30u32,
+        fps_den: 1u32,
+        has_audio: false,
+        audio_track_count: 0u32,
+        audio_sample_rate: 48000u32,
+        audio_channels: 2u32,
+        is_hdr: false,
+        first_pts_ns: 0u64,
+        keyframes_ns: [],
+    }
+}
+
+pub fn StudioState.new() -> StudioState {
+    StudioState {
+        media: empty_media_meta(),
+        plan: CutPlan.new(0u64),
+        thumbs: [
+            ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+            ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+            ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(), ui.ImageId.none(),
+        ],
+        main_slot: ui.ExternalSlot { raw: MAIN_STAGE_SLOT },
+        cut_slots: [
+            ui.ExternalSlot { raw: 2u32 }, ui.ExternalSlot { raw: 3u32 },
+            ui.ExternalSlot { raw: 4u32 }, ui.ExternalSlot { raw: 5u32 },
+            ui.ExternalSlot { raw: 6u32 }, ui.ExternalSlot { raw: 7u32 },
+            ui.ExternalSlot { raw: 8u32 }, ui.ExternalSlot { raw: 9u32 },
+            ui.ExternalSlot { raw: 10u32 }, ui.ExternalSlot { raw: 11u32 },
+            ui.ExternalSlot { raw: 12u32 }, ui.ExternalSlot { raw: 13u32 },
+        ],
+    }
+}
+
+pub fn StudioState.is_preview_active(s: StudioState) -> bool {
+    s.preview_all || s.hovered_cut is .Some(_)
+}
+
+pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
+    let dur = m.duration_ns
+    s.has_media = true
+    s.media = m
+    s.plan = CutPlan.new(dur)
+    s.playhead_ns = 0u64
+    s.playing = false
+    s.preview_all = false
+    s.hovered_cut = .None
+    s.cut_page = 0u64
+    s.splice_phase_ms = 0u64
+    s.loading = false
+    s.loading_msg = ""
+    s.error_msg = ""
+    s.receipt = .None
+    s.status_msg = "Ready"
+    s.want_decode_main = true
+    s.want_decode_page = true
+    s.decode_page_gen += 1u64
+}
+
+pub fn StudioState.clamp_cut_page(mut s: StudioState) {
+    let pages = cut_page_count(s.plan.proposed_cut_count())
+    if s.cut_page >= pages {
+        s.cut_page = pages - 1u64
+    }
+}
+
+pub fn StudioState.base_name(s: StudioState) -> str {
+    if s.media.path.is_empty() { return "" }
+    let parts = s.media.path.split("/")
+    if parts.len() > 0u64 {
+        parts[parts.len() - 1u64].clone()
+    } else {
+        s.media.path.clone()
+    }
+}
+
+pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
+    match msg {
+        .Noop => ()
+        .OpenDialog => { s.want_open_dialog = true }
+        .PastePath => { s.want_paste_path = true }
+        .AutoPauses => {
+            if s.has_media && !s.exporting {
+                s.want_auto_pauses = true
+                s.status_msg = "Scanning audio pauses…"
+            }
+        }
+        .SplitAtPlayhead => {
+            if s.has_media && s.plan.split_at(s.playhead_ns, s.media) {
+                s.status_msg = "Split at ${format_timecode_ns(s.playhead_ns)}"
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+            }
+        }
+        .ToggleCurrentSegment => {
+            if s.has_media {
+                if s.plan.segment_index_at(s.playhead_ns) is .Some(idx) {
+                    if s.plan.toggle_segment(idx) {
+                        s.clamp_cut_page()
+                        s.want_decode_page = true
+                        s.decode_page_gen += 1u64
+                        s.status_msg = if s.plan.segments[idx].keep { "Segment restored" } else { "Segment marked as cut" }
+                    }
+                }
+            }
+        }
+        .SetIn => {
+            if s.has_media && s.plan.set_in_point(s.playhead_ns, s.media) {
+                s.clamp_cut_page()
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+                s.status_msg = "Trim In set to ${format_timecode_ns(s.playhead_ns)}"
+            }
+        }
+        .SetOut => {
+            if s.has_media && s.plan.set_out_point(s.playhead_ns, s.media) {
+                s.clamp_cut_page()
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+                s.status_msg = "Trim Out set to ${format_timecode_ns(s.playhead_ns)}"
+            }
+        }
+        .Undo => {
+            if s.plan.undo() {
+                s.clamp_cut_page()
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+                s.status_msg = "Undid edit"
+            }
+        }
+        .Redo => {
+            if s.plan.redo() {
+                s.clamp_cut_page()
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+                s.status_msg = "Redid edit"
+            }
+        }
+        .SetMode { mode } => {
+            s.mode = mode
+            s.want_decode_page = true
+            s.decode_page_gen += 1u64
+            s.status_msg = match mode {
+                .FastCopy => "Fast Copy: keyframe-aligned lossless passthrough"
+                .PreciseExport => "Precise Export: frame-accurate VideoToolbox re-encode"
+            }
+        }
+        .StartExport => {
+            if s.has_media && !s.exporting {
+                if s.plan.kept_duration_ns() == 0u64 {
+                    s.error_msg = "Cannot export: all segments are marked as Cut."
+                } else {
+                    s.want_export_dialog = true
+                }
+            }
+        }
+        .CancelExport => {
+            if s.exporting {
+                s.want_cancel_export = true
+                s.status_msg = "Cancelling export…"
+            }
+        }
+        .RevealLastExport => {
+            if s.receipt is .Some(r) {
+                s.want_reveal_path = r.path.clone()
+            }
+        }
+        .DismissError => { s.error_msg = "" }
+        .DismissReceipt => { s.receipt = .None }
+        .TogglePlay => {
+            if s.has_media { s.playing = !s.playing }
+        }
+        .StepFrame { delta } => {
+            if s.has_media {
+                s.playing = false
+                s.playhead_ns = step_frame_ns(s.media, s.playhead_ns, delta)
+                s.want_decode_main = true
+            }
+        }
+        .StepKeyframe { forward } => {
+            if s.has_media {
+                s.playing = false
+                s.playhead_ns = step_keyframe_ns(s.media.keyframes_ns.view_of(), s.playhead_ns, forward, s.media.duration_ns)
+                s.want_haptic = true
+                s.want_decode_main = true
+            }
+        }
+        .ScrubPermille { permille } => {
+            if s.has_media {
+                let p = std.num.clamp<u64>(permille, 0u64, 1000u64)
+                s.playing = false
+                s.playhead_ns = (s.media.duration_ns * p) / 1000u64
+                s.want_decode_main = true
+            }
+        }
+        .TogglePreviewAll => {
+            s.preview_all = !s.preview_all
+            if s.preview_all {
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+            }
+        }
+        .SelectCut { cut_idx } => {
+            let cuts = s.plan.proposed_cut_indices()
+            if cut_idx < cuts.len() {
+                let seg = s.plan.segments[cuts[cut_idx]]
+                s.playing = false
+                s.playhead_ns = seg.start_ns
+                s.want_decode_main = true
+                s.status_msg = "Jumped to cut ${cut_idx + 1u64} (${format_timecode_ns(seg.start_ns)})"
+            }
+        }
+        .ToggleCutKeep { cut_idx } => {
+            let cuts = s.plan.proposed_cut_indices()
+            if cut_idx < cuts.len() {
+                if s.plan.set_segment_keep(cuts[cut_idx], true) {
+                    s.clamp_cut_page()
+                    s.hovered_cut = .None
+                    s.want_decode_page = true
+                    s.decode_page_gen += 1u64
+                    s.status_msg = "Restored cut segment"
+                }
+            }
+        }
+        .HoverCut { cut_idx } => {
+            s.hovered_cut = cut_idx
+        }
+        .PrevCutPage => {
+            if s.cut_page > 0u64 {
+                s.cut_page -= 1u64
+                s.hovered_cut = .None
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+            }
+        }
+        .NextCutPage => {
+            let pages = cut_page_count(s.plan.proposed_cut_count())
+            if s.cut_page + 1u64 < pages {
+                s.cut_page += 1u64
+                s.hovered_cut = .None
+                s.want_decode_page = true
+                s.decode_page_gen += 1u64
+            }
+        }
+        .Tick { now_ns } => {
+            let dt_ns = if s.last_tick_ns > 0u64 && now_ns > s.last_tick_ns {
+                std.num.min<u64>(now_ns - s.last_tick_ns, 100000000u64)
+            } else {
+                16666667u64
+            }
+            s.last_tick_ns = now_ns
+            if s.is_preview_active() && s.plan.proposed_cut_count() > 0u64 {
+                s.splice_phase_ms = (s.splice_phase_ms + (dt_ns / 1000000u64)) % SPLICE_WINDOW_MS
+            }
+            if s.playing && s.has_media {
+                let next_ns = s.playhead_ns + dt_ns
+                if next_ns >= s.media.duration_ns {
+                    s.playhead_ns = 0u64
+                    s.playing = false
+                } else {
+                    s.playhead_ns = next_ns
+                }
+                s.want_decode_main = true
+            }
+        }
+        .Quit => { cmds.quit() }
+    }
+    move cmds
+}

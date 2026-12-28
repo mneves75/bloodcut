@@ -1,0 +1,88 @@
+namespace bloodcut.ui_tests
+
+priv fn ui_sample_meta() -> bloodcut.MediaMeta {
+    bloodcut.MediaMeta {
+        path: "/tmp/demo_4k.mov",
+        duration_ns: 20000000000u64,
+        file_size_bytes: 10234193u64,
+        width: 3840u32,
+        height: 2160u32,
+        codec: bloodcut.CODEC_HEVC,
+        container: bloodcut.CONTAINER_MOV,
+        fps_num: 30u32,
+        fps_den: 1u32,
+        has_audio: true,
+        audio_track_count: 1u32,
+        audio_sample_rate: 48000u32,
+        audio_channels: 2u32,
+        is_hdr: false,
+        first_pts_ns: 0u64,
+        keyframes_ns: [0u64, 2000000000u64, 4000000000u64, 6000000000u64, 8000000000u64, 10000000000u64],
+    }
+}
+
+test "headless studio UI switches modes, splits, toggles cuts, pages >12 cuts, and handles errors" {
+    let s = bloodcut.StudioState.new()
+    let w = ui.Scene.open<bloodcut.AppMsg>(128, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+
+    // Empty state renders cleanly.
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bloodcut.draw_studio)
+    let open_id = ui.key("root").child("topbar").child("open")
+    w.input_with(mut s, .Activate { id: open_id }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.want_open_dialog
+    s.want_open_dialog = false
+
+    // Load media and exercise Fast Copy <-> Precise Export toggle.
+    s.load_media(move ui_sample_meta())
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bloodcut.draw_studio)
+    assert s.mode is .FastCopy
+    let prec_id = ui.key("root").child("topbar").child("mode_seg").child("mode_precise")
+    w.input_with(mut s, .Activate { id: prec_id }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.mode is .PreciseExport
+
+    // Split + toggle cut via topbar + transport messages.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right, mods: ui.Mods { shift: true } }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.playhead_ns == 2000000000u64
+    assert s.want_haptic
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 115u32 }, mods: ui.Mods {} }, bloodcut.draw_studio, bloodcut.update_studio)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 120u32 }, mods: ui.Mods {} }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.plan.proposed_cut_count() == 1u64
+
+    // Preview All activates simultaneous preview across proposed cuts and advances splice phase on Tick.
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bloodcut.draw_studio)
+    let prev_all_id = ui.key("root").child("workspace").child("cut_deck").child("deck_hdr").child("prev_all")
+    w.input_with(mut s, .Activate { id: prev_all_id }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.is_preview_active()
+    let c1 = ui.Cmds.new<bloodcut.AppMsg>()
+    let _ = bloodcut.update_studio(mut s, .Tick { now_ns: 100000000u64 }, move c1)
+    let c2 = ui.Cmds.new<bloodcut.AppMsg>()
+    let _ = bloodcut.update_studio(mut s, .Tick { now_ns: 150000000u64 }, move c2)
+    assert s.splice_phase_ms > 0u64
+
+    // Undo restores the cut cleanly.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 122u32 }, mods: ui.Mods { cmd: true } }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.plan.proposed_cut_count() == 0u64
+
+    // Paging >12 cuts renders page 1 and page 2 cleanly.
+    let sils: Vec<bloodcut.BcRangeNs> = []
+    for i in 0..14u64 {
+        let a = (i * 1200000000u64) + 200000000u64
+        sils.push(bloodcut.BcRangeNs { start_ns: a, end_ns: a + 500000000u64 })
+    }
+    let added = s.plan.apply_silence_proposals(sils.view_of(), s.media)
+    assert added == 14u64
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bloodcut.draw_studio)
+    let next_id = ui.key("root").child("workspace").child("cut_deck").child("deck_hdr").child("pg_next")
+    w.input_with(mut s, .Activate { id: next_id }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.cut_page == 1u64
+
+    // Error banner displays and dismisses cleanly.
+    s.error_msg = "corrupt container"
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, bloodcut.draw_studio)
+    let dis_id = ui.key("root").child("error_banner").child("err_dismiss")
+    w.input_with(mut s, .Activate { id: dis_id }, bloodcut.draw_studio, bloodcut.update_studio)
+    assert s.error_msg.is_empty()
+}

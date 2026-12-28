@@ -1,0 +1,532 @@
+namespace bloodcut
+
+// Precision Dark Cinema palette (neutral obsidian, zero cream, zero purple-blue gradients)
+priv fn c_bg() -> ui.Color { ui.Color.srgb(17u8, 18u8, 20u8, 1.0) }
+priv fn c_surface() -> ui.Color { ui.Color.srgb(24u8, 26u8, 30u8, 1.0) }
+priv fn c_bar() -> ui.Color { ui.Color.srgb(34u8, 37u8, 43u8, 1.0) }
+priv fn c_border() -> ui.Color { ui.Color.srgb(45u8, 49u8, 57u8, 1.0) }
+priv fn c_text() -> ui.Color { ui.Color.srgb(243u8, 244u8, 246u8, 1.0) }
+priv fn c_muted() -> ui.Color { ui.Color.srgb(156u8, 163u8, 175u8, 1.0) }
+priv fn c_crimson() -> ui.Color { ui.Color.srgb(229u8, 57u8, 69u8, 1.0) }
+priv fn c_crimson_soft() -> ui.Color { ui.Color.srgb(229u8, 57u8, 69u8, 0.30) }
+priv fn c_emerald() -> ui.Color { ui.Color.srgb(34u8, 197u8, 94u8, 1.0) }
+priv fn c_emerald_soft() -> ui.Color { ui.Color.srgb(34u8, 197u8, 94u8, 0.16) }
+priv fn c_amber() -> ui.Color { ui.Color.srgb(245u8, 158u8, 11u8, 1.0) }
+priv fn c_amber_soft() -> ui.Color { ui.Color.srgb(245u8, 158u8, 11u8, 0.16) }
+priv fn c_black() -> ui.Color { ui.Color.srgb(8u8, 9u8, 11u8, 1.0) }
+
+priv fn mono_font(size_pt: f32) -> ui.Font {
+    ui.Font { size_pt, tabular_digits: true }
+}
+
+priv fn draw_toolbar(s: StudioState, mut v: ui.View<AppMsg>, compact: bool) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(c_bar()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let title_st = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 15.0 } })
+    let sub_st = v.style(ui.Style { color: .Some(c_muted()), font: mono_font(11.0) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        hover_bg: .Some(ui.Color.srgb(44u8, 48u8, 56u8, 1.0)),
+        pressed_bg: .Some(ui.Color.srgb(55u8, 60u8, 70u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: mono_font(12.0),
+    })
+    let fast_active = s.mode is .FastCopy
+    let fast_st = v.style(ui.Style {
+        bg: .Some(if fast_active { c_emerald_soft() } else { c_surface() }),
+        hover_bg: .Some(c_emerald_soft()),
+        border_w: 1.0,
+        border: .Some(if fast_active { c_emerald() } else { c_border() }),
+        color: .Some(if fast_active { c_emerald() } else { c_muted() }),
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: mono_font(12.0),
+    })
+    let precise_st = v.style(ui.Style {
+        bg: .Some(if !fast_active { c_amber_soft() } else { c_surface() }),
+        hover_bg: .Some(c_amber_soft()),
+        border_w: 1.0,
+        border: .Some(if !fast_active { c_amber() } else { c_border() }),
+        color: .Some(if !fast_active { c_amber() } else { c_muted() }),
+        radius: 5.0,
+        pad: ui.Insets.xy(10.0, 6.0),
+        font: mono_font(12.0),
+    })
+    let export_st = v.style(ui.Style {
+        bg: .Some(if s.has_media && !s.exporting { c_crimson() } else { c_surface() }),
+        hover_bg: .Some(ui.Color.srgb(242u8, 72u8, 84u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(if s.has_media && !s.exporting { c_crimson() } else { c_border() }),
+        color: .Some(if s.has_media && !s.exporting { c_text() } else { c_muted() }),
+        radius: 5.0,
+        pad: ui.Insets.xy(12.0, 6.0),
+        font: mono_font(12.0),
+    })
+
+    v.row("topbar", ui.Box { gap: 8.0, align: .Center, style: bar_st }) { mut v =>
+        v.col("brand_col", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("brand", "BloodCut", title_st)
+            if s.has_media {
+                let hdr_tag = if s.media.is_hdr { " · HDR" } else { "" }
+                let meta_line = "${s.base_name()} · ${codec_name(s.media.codec)} ${s.media.width}x${s.media.height} · ${s.media.fps_num}/${s.media.fps_den} fps · ${s.media.keyframes_ns.len()} KF${hdr_tag}"
+                v.text("meta", meta_line, sub_st)
+            } else {
+                v.text("meta", "Local H.264 / HEVC · MP4 / MOV / M4V · zero network", sub_st)
+            }
+        }
+        v.button_box("open", "Open", .Hug, .Hug, btn_st, .OpenDialog)
+        if s.has_media {
+            v.button_box("pauses", if compact { "Pauses" } else { "Auto Pauses" }, .Hug, .Hug, btn_st, .AutoPauses)
+            v.button_box("split", "Split", .Hug, .Hug, btn_st, .SplitAtPlayhead)
+            if !compact {
+                v.button_box("undo", "Undo", .Hug, .Hug, btn_st, .Undo)
+            }
+        }
+        v.row("mode_seg", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+            v.button_box("mode_fast", if compact { "Fast" } else { "Fast Copy" }, .Hug, .Hug, fast_st, .SetMode { mode: .FastCopy })
+            v.button_box("mode_precise", if compact { "Precise" } else { "Precise Export" }, .Hug, .Hug, precise_st, .SetMode { mode: .PreciseExport })
+        }
+        v.button_box("export", if s.exporting { "Exporting…" } else { "Export…" }, .Hug, .Hug, export_st, .StartExport)
+    }
+}
+
+priv fn draw_error_banner(s: StudioState, mut v: ui.View<AppMsg>) {
+    if s.error_msg.is_empty() { return }
+    let err_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(52u8, 20u8, 23u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(c_crimson()),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let txt_st = v.style(ui.Style { color: .Some(c_text()), font: mono_font(12.0) })
+    let dismiss_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_crimson()),
+        color: .Some(c_text()),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: mono_font(11.0),
+    })
+    v.row("error_banner", ui.Box { gap: 10.0, align: .Center, style: err_st }) { mut v =>
+        v.text_box("err_txt", s.error_msg, .Fill, .Hug, txt_st)
+        v.button_box("err_dismiss", "Dismiss", .Hug, .Hug, dismiss_st, .DismissError)
+    }
+}
+
+priv fn draw_empty_state(mut v: ui.View<AppMsg>) {
+    let card_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 8.0,
+        pad: ui.Insets.all(28.0),
+    })
+    let h_st = v.style(ui.Style { color: .Some(c_text()), font: ui.Font { size_pt: 22.0 } })
+    let p_st = v.style(ui.Style { color: .Some(c_muted()), font: ui.Font { size_pt: 13.0 } })
+    let fast_st = v.style(ui.Style { color: .Some(c_emerald()), font: mono_font(12.0) })
+    let prec_st = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(12.0) })
+    let primary_st = v.style(ui.Style {
+        bg: .Some(c_crimson()),
+        hover_bg: .Some(ui.Color.srgb(242u8, 72u8, 84u8, 1.0)),
+        color: .Some(c_text()),
+        radius: 5.0,
+        pad: ui.Insets.xy(16.0, 9.0),
+        font: mono_font(13.0),
+    })
+    let sec_st = v.style(ui.Style {
+        bg: .Some(c_bar()),
+        hover_bg: .Some(ui.Color.srgb(44u8, 48u8, 56u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 5.0,
+        pad: ui.Insets.xy(14.0, 9.0),
+        font: mono_font(13.0),
+    })
+
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 14.0, style: card_st }) { mut v =>
+        v.text("empty_h", "Open a recording to cut", h_st)
+        v.text("empty_p", "Local H.264 / HEVC MP4, MOV, or M4V. Zero network, zero cloud, zero ffmpeg calls.", p_st)
+        v.row("empty_btns", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+            v.button_box("empty_open", "Open Video… (⌘O)", .Hug, .Hug, primary_st, .OpenDialog)
+            v.button_box("empty_paste", "Paste File Path (⌘V)", .Hug, .Hug, sec_st, .PastePath)
+        }
+        v.row("empty_modes", ui.Box { w: .Hug, gap: 20.0 }) { mut v =>
+            v.text("em_fast", "Fast Copy: keyframe-aligned lossless passthrough", fast_st)
+            v.text("em_prec", "Precise Export: frame-accurate VideoToolbox re-encode", prec_st)
+        }
+    }
+}
+
+priv fn draw_main_stage(s: StudioState, mut v: ui.View<AppMsg>, stage_w: f32) {
+    let stage_h = (stage_w - 20.0) * 9.0 / 16.0
+    let img_w = stage_w - 20.0
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let frame_bg = v.style(ui.Style { bg: .Some(c_black()), radius: 4.0 })
+    let tc_st = v.style(ui.Style { color: .Some(c_text()), font: mono_font(13.0) })
+    let mut_st = v.style(ui.Style { color: .Some(c_muted()), font: mono_font(11.0) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(c_bar()),
+        hover_bg: .Some(ui.Color.srgb(44u8, 48u8, 56u8, 1.0)),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 5.0),
+        font: mono_font(11.0),
+    })
+
+    let cur_keep = match s.plan.segment_index_at(s.playhead_ns) {
+        .Some(ix) => s.plan.segments[ix].keep
+        .None => true
+    }
+    let badge_st = v.style(ui.Style {
+        bg: .Some(if cur_keep { c_emerald_soft() } else { c_crimson_soft() }),
+        border_w: 1.0,
+        border: .Some(if cur_keep { c_emerald() } else { c_crimson() }),
+        color: .Some(if cur_keep { c_emerald() } else { c_crimson() }),
+        radius: 4.0,
+        pad: ui.Insets.xy(7.0, 3.0),
+        font: mono_font(10.0),
+    })
+
+    v.col("stage", ui.Box { w: .Fixed(stage_w), gap: 8.0, style: panel_st }) { mut v =>
+        v.stack("viewport", ui.Box { w: .Fixed(img_w), h: .Fixed(stage_h), align: .Center, justify: .Center, style: frame_bg }) { mut v =>
+            v.image("main_img", ui.Size { w: img_w, h: stage_h }, ui.ImageId.external(s.main_slot))
+        }
+        let fi = frame_index_at(s.media, s.playhead_ns)
+        let ft = frame_count(s.media)
+        v.row("hud", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("tc", "${format_timecode_ns(s.playhead_ns)} / ${format_timecode_ns(s.media.duration_ns)}", tc_st)
+            v.text("fidx", "f ${fi}/${ft}", mut_st)
+            v.text("seg_badge", if cur_keep { "KEEP" } else { "CUT" }, badge_st)
+            v.spacer("hud_sp", .Fill, .Fixed(1.0))
+            if s.mode is .FastCopy {
+                let fp = s.plan.resolve_fast_copy(s.media.keyframes_ns.view_of())
+                let snap_st = v.style(ui.Style { color: .Some(c_emerald()), font: mono_font(11.0) })
+                v.text("snap_hud", "max Δ -${fp.max_snap_delta_ns / 1000000u64}ms", snap_st)
+            } else {
+                let p_st = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(11.0) })
+                v.text("snap_hud", "exact frame", p_st)
+            }
+        }
+        v.row("transport", ui.Box { gap: 5.0, align: .Center }) { mut v =>
+            v.button_box("kf_prev", "‹ KF", .Hug, .Hug, btn_st, .StepKeyframe { forward: false })
+            v.button_box("fr_prev", "‹ 1f", .Hug, .Hug, btn_st, .StepFrame { delta: -1i64 })
+            v.button_box("play", if s.playing { "Pause" } else { "Play" }, .Hug, .Hug, btn_st, .TogglePlay)
+            v.button_box("fr_next", "1f ›", .Hug, .Hug, btn_st, .StepFrame { delta: 1i64 })
+            v.button_box("kf_next", "KF ›", .Hug, .Hug, btn_st, .StepKeyframe { forward: true })
+            v.spacer("tr_sp", .Fill, .Fixed(1.0))
+            v.button_box("set_in", "I", .Hug, .Hug, btn_st, .SetIn)
+            v.button_box("set_out", "O", .Hug, .Hug, btn_st, .SetOut)
+            v.button_box("tr_split", "S", .Hug, .Hug, btn_st, .SplitAtPlayhead)
+            v.button_box("tr_toggle", "X", .Hug, .Hug, btn_st, .ToggleCurrentSegment)
+        }
+    }
+}
+
+priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, tile_w: f32) {
+    let tile_h = tile_w * 9.0 / 16.0
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(c_text()), font: mono_font(12.0) })
+    let muted_st = v.style(ui.Style { color: .Some(c_muted()), font: mono_font(11.0) })
+    let cuts = s.plan.proposed_cut_indices()
+    let total = cuts.len()
+    let pages = cut_page_count(total)
+    let preview_active = s.is_preview_active()
+    let active_btn_st = v.style(ui.Style {
+        bg: .Some(if s.preview_all { c_crimson_soft() } else { c_bar() }),
+        border_w: 1.0,
+        border: .Some(if s.preview_all { c_crimson() } else { c_border() }),
+        color: .Some(if s.preview_all { c_text() } else { c_muted() }),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: mono_font(11.0),
+    })
+    let page_btn_st = v.style(ui.Style {
+        bg: .Some(c_bar()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 4.0,
+        pad: ui.Insets.xy(7.0, 4.0),
+        font: mono_font(11.0),
+    })
+
+    v.col("cut_deck", ui.Box { w: .Fill, gap: 8.0, style: panel_st }) { mut v =>
+        v.row("deck_hdr", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("deck_t", "Proposed Cuts (${total})", lbl_st)
+            v.spacer("deck_sp", .Fill, .Fixed(1.0))
+            if pages > 1u64 {
+                v.button_box("pg_prev", "‹", .Hug, .Hug, page_btn_st, .PrevCutPage)
+                v.text("pg_lbl", "${s.cut_page + 1u64}/${pages}", muted_st)
+                v.button_box("pg_next", "›", .Hug, .Hug, page_btn_st, .NextCutPage)
+            }
+            v.button_box("prev_all", if preview_active { "Preview Live" } else { "Preview All" }, .Hug, .Hug, active_btn_st, .TogglePreviewAll)
+        }
+        if total == 0u64 {
+            v.col("no_cuts", ui.Box { h: .Fixed(180.0), align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                v.text("nc_1", "No cuts proposed yet", muted_st)
+                v.text("nc_2", "Press Split (S) + Cut (X), or click Auto Pauses.", muted_st)
+            }
+            return
+        }
+
+        let start_ix = s.cut_page * MAX_PREVIEW_TILES
+        let remaining = if total > start_ix { total - start_ix } else { 0u64 }
+        let shown = std.num.min<u64>(remaining, MAX_PREVIEW_TILES)
+        let rows = (shown + deck_cols - 1u64) / deck_cols
+
+        let new_hover: Option<u64> = .None
+        for r in 0..rows {
+            v.row("cut_row_${r}", ui.Box { gap: 6.0 }) { mut v =>
+                for c in 0..deck_cols {
+                    let local_ix = r * deck_cols + c
+                    if local_ix >= shown { continue }
+                    let global_ix = start_ix + local_ix
+                    let seg = s.plan.segments[cuts[global_ix]]
+                    let sample = splice_preview_sample(s.plan, global_ix, s.splice_phase_ms, s.mode, s.media)
+                    let card_id = v.scope_id().child("cut_${local_ix}")
+                    let hot = v.hover_within(card_id)
+                    if hot { new_hover = .Some(global_ix) }
+                    let flash = preview_active && sample.splice_flash
+                    let card_border = if flash { c_crimson() } else if hot { c_text() } else { c_border() }
+                    let card_st = v.style(ui.Style {
+                        bg: .Some(c_bar()),
+                        hover_bg: .Some(ui.Color.srgb(40u8, 44u8, 52u8, 1.0)),
+                        border_w: if flash { 2.0 } else { 1.0 },
+                        border: .Some(card_border),
+                        radius: 5.0,
+                        pad: ui.Insets.all(5.0),
+                    })
+                    let restore_st = v.style(ui.Style {
+                        bg: .Some(c_surface()),
+                        border_w: 1.0,
+                        border: .Some(c_border()),
+                        color: .Some(c_muted()),
+                        radius: 3.0,
+                        pad: ui.Insets.xy(5.0, 2.0),
+                        font: mono_font(10.0),
+                    })
+                    let meta_st = v.style(ui.Style { color: .Some(c_text()), font: mono_font(10.0) })
+                    let tag_st = v.style(ui.Style {
+                        color: .Some(if seg.origin is .SilencePause { c_amber() } else { c_muted() }),
+                        font: mono_font(10.0),
+                    })
+
+                    v.col("cut_${local_ix}", ui.Box { w: .Fixed(tile_w + 10.0), gap: 3.0, style: card_st }) { mut v =>
+                        v.on_click(.SelectCut { cut_idx: global_ix })
+                        v.image("tile_${local_ix}", ui.Size { w: tile_w, h: tile_h }, ui.ImageId.external(s.cut_slots[local_ix]))
+                        v.row("cmeta_${local_ix}", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+                            v.text("cr_${local_ix}", "${format_timecode_ns(seg.start_ns)}", meta_st)
+                            v.spacer("csp_${local_ix}", .Fill, .Fixed(1.0))
+                            v.text("co_${local_ix}", if seg.origin is .SilencePause { "PAUSE" } else { "CUT" }, tag_st)
+                            v.button_box("ck_${local_ix}", "Keep", .Hug, .Hug, restore_st, .ToggleCutKeep { cut_idx: global_ix })
+                        }
+                        if s.mode is .FastCopy && sample.snap_delta_ns > 0u64 {
+                            let d_st = v.style(ui.Style { color: .Some(c_emerald()), font: mono_font(10.0) })
+                            v.text("cd_${local_ix}", "Fast snap -${sample.snap_delta_ns / 1000000u64}ms", d_st)
+                        }
+                    }
+                }
+            }
+        }
+        // Attach a zero-size marker only if hover changed via Live pointer polling in main.
+        let _ = new_hover
+    }
+}
+
+priv fn draw_timeline(s: StudioState, mut v: ui.View<AppMsg>, total_w: f32) {
+    let strip_w = std.num.max<f32>(total_w - 24.0, 240.0)
+    let thumb_h: f32 = 64.0
+    let tw = strip_w / THUMB_COUNT.to_f32()
+    let panel_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 6.0,
+        pad: ui.Insets.all(10.0),
+    })
+    let lbl_st = v.style(ui.Style { color: .Some(c_muted()), font: mono_font(11.0) })
+
+    v.col("timeline_panel", ui.Box { gap: 6.0, style: panel_st }) { mut v =>
+        v.row("tl_hdr", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+            v.text("tl_lbl", "Timeline · Click or drag to scrub · Emerald ticks = IDR keyframes", lbl_st)
+            v.spacer("tl_sp", .Fill, .Fixed(1.0))
+            v.text("tl_kept", "Kept ${format_timecode_ns(s.plan.kept_duration_ns())} / ${format_timecode_ns(s.media.duration_ns)}", lbl_st)
+        }
+        v.stack("tl_track", ui.Box { w: .Fixed(strip_w), h: .Fixed(thumb_h) }) { mut v =>
+            v.row("tl_thumbs", ui.Box { w: .Fixed(strip_w), h: .Fixed(thumb_h), gap: 0.0 }) { mut v =>
+                for i in 0..THUMB_COUNT {
+                    v.image("th_${i}", ui.Size { w: tw, h: thumb_h }, s.thumbs[i])
+                }
+            }
+            // Cut-out overlays + emerald keyframe ticks + crimson playhead drawn over thumbnails.
+            let play_x = if s.media.duration_ns > 0u64 {
+                (s.playhead_ns.to_f32() / s.media.duration_ns.to_f32()) * strip_w
+            } else {
+                0.0
+            }
+            let segs = s.plan.segments.view_of()
+            let kfs = s.media.keyframes_ns.view_of()
+            let dur_f = if s.media.duration_ns > 0u64 { s.media.duration_ns.to_f32() } else { 1.0 }
+
+            v.canvas("tl_overlay", ui.Size { w: strip_w, h: thumb_h }) { mut c, _ =>
+                // Shaded cut regions
+                for seg in segs {
+                    if !seg.keep {
+                        let x0 = (seg.start_ns.to_f32() / dur_f) * strip_w
+                        let x1 = (seg.end_ns.to_f32() / dur_f) * strip_w
+                        let cut_fill = c_crimson_soft()
+                        c.tri_solid(ui.canvas.Pt.new(x0, 0.0), ui.canvas.Pt.new(x1, 0.0), ui.canvas.Pt.new(x1, thumb_h), cut_fill, 0u32)
+                        c.tri_solid(ui.canvas.Pt.new(x0, 0.0), ui.canvas.Pt.new(x1, thumb_h), ui.canvas.Pt.new(x0, thumb_h), cut_fill, 0u32)
+                    }
+                }
+                // Emerald IDR keyframe ticks (capped for canvas stroke budget)
+                let kf_st = ui.canvas.StrokeStyle { width: 1.5, ink: c_emerald(), caps: ui.CAP_ROUND }
+                let max_ticks = std.num.min<u64>(kfs.len(), 64u64)
+                for i in 0..max_ticks {
+                    let x = (kfs[i].to_f32() / dur_f) * strip_w
+                    c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 12.0), kf_st)
+                }
+                // Crimson playhead
+                let ph_st = ui.canvas.StrokeStyle { width: 2.5, ink: c_crimson(), caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(play_x, 0.0), ui.canvas.Pt.new(play_x, thumb_h), ph_st)
+            }
+            v.on_drag { ev: ui.DragEvent =>
+                let rw = if ev.rect.w > 1.0 { ev.rect.w } else { strip_w }
+                let rel = std.num.clamp<f32>(ev.x - ev.rect.x, 0.0, rw)
+                let pm = ((rel / rw) * 1000.0).to_u64()
+                .Some(.ScrubPermille { permille: pm })
+            }
+        }
+    }
+}
+
+priv fn draw_footer(s: StudioState, mut v: ui.View<AppMsg>) {
+    let foot_st = v.style(ui.Style {
+        bg: .Some(c_bar()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        radius: 6.0,
+        pad: ui.Insets.xy(12.0, 8.0),
+    })
+    let txt_st = v.style(ui.Style { color: .Some(c_muted()), font: mono_font(11.0) })
+    let fast_st = v.style(ui.Style { color: .Some(c_emerald()), font: mono_font(11.0) })
+    let prec_st = v.style(ui.Style { color: .Some(c_amber()), font: mono_font(11.0) })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(c_surface()),
+        border_w: 1.0,
+        border: .Some(c_border()),
+        color: .Some(c_text()),
+        radius: 4.0,
+        pad: ui.Insets.xy(8.0, 4.0),
+        font: mono_font(11.0),
+    })
+
+    v.row("footer", ui.Box { gap: 12.0, align: .Center, style: foot_st }) { mut v =>
+        if s.exporting {
+            v.text("exp_prog", "Exporting ${s.export_permille / 10u32}%", fast_st)
+            v.button_box("exp_cancel", "Cancel Export", .Hug, .Hug, btn_st, .CancelExport)
+        } else if s.receipt is .Some(r) {
+            let pct = if r.source_bytes > 0u64 { (r.output_bytes * 100u64) / r.source_bytes } else { 0u64 }
+            let m_lbl = if r.mode is .FastCopy { "Fast Copy" } else { "Precise Export" }
+            let warn = if r.hdr_downconverted { " · HDR→SDR" } else { "" }
+            let aud = if r.extra_audio_tracks_dropped > 0u32 { " · ${r.extra_audio_tracks_dropped} extra audio dropped" } else { "" }
+            v.text("rcpt", "Receipt: ${m_lbl} · ${r.elapsed_ms}ms · ${format_bytes_mb(r.output_bytes)} (${pct}% of src)${warn}${aud}", fast_st)
+            v.spacer("ft_sp", .Fill, .Fixed(1.0))
+            v.button_box("reveal", "Reveal in Finder", .Hug, .Hug, btn_st, .RevealLastExport)
+            v.button_box("rcpt_x", "Close", .Hug, .Hug, btn_st, .DismissReceipt)
+        } else if s.has_media {
+            if s.mode is .FastCopy {
+                let fp = s.plan.resolve_fast_copy(s.media.keyframes_ns.view_of())
+                let ov = if fp.cuts_collapsed > 0u64 {
+                    " · ${fp.cuts_collapsed} cut(s) collapsed (+${fp.total_restored_ns / 1000000u64}ms restored)"
+                } else {
+                    ""
+                }
+                v.text("ft_mode", "Fast Copy (lossless passthrough) · max snap -${fp.max_snap_delta_ns / 1000000u64}ms${ov}", fast_st)
+            } else {
+                let hdr_w = if s.media.is_hdr { " · HDR input will convert to 8-bit SDR" } else { "" }
+                let aud_w = if s.media.audio_track_count > 1u32 { " · extra audio tracks dropped" } else { "" }
+                v.text("ft_mode", "Precise Export (VideoToolbox ${codec_name(s.media.codec)}) · exact cut boundaries${hdr_w}${aud_w}", prec_st)
+            }
+            v.spacer("ft_sp", .Fill, .Fixed(1.0))
+            v.text("ft_status", s.status_msg, txt_st)
+        } else {
+            v.text("ft_idle", "BloodCut v0.1.0 · Blood 0.0.25 + AVFoundation · local-file-only", txt_st)
+        }
+    }
+}
+
+pub fn draw_studio(s: StudioState, mut v: ui.View<AppMsg>) {
+    let vp = v.vp()
+    let compact = vp.w < 1080.0
+    let root_st = v.style(ui.Style { bg: .Some(c_bg()), pad: ui.Insets.all(12.0) })
+
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root_st }) { mut v =>
+        // Global keyboard shortcuts
+        v.key(ui.KeyIn.Space, ui.Mods {}, .TogglePlay)
+        v.key(ui.KeyIn.Left, ui.Mods {}, .StepFrame { delta: -1i64 })
+        v.key(ui.KeyIn.Right, ui.Mods {}, .StepFrame { delta: 1i64 })
+        v.key(ui.KeyIn.Left, ui.Mods { shift: true }, .StepKeyframe { forward: false })
+        v.key(ui.KeyIn.Right, ui.Mods { shift: true }, .StepKeyframe { forward: true })
+        v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods {}, .SplitAtPlayhead)       // s
+        v.key(ui.KeyIn.Char { ch: 120u32 }, ui.Mods {}, .ToggleCurrentSegment)  // x
+        v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods {}, .SetIn)                 // i
+        v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods {}, .SetOut)                // o
+        v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true }, .Undo)       // Cmd+Z
+        v.key(ui.KeyIn.Char { ch: 122u32 }, ui.Mods { cmd: true, shift: true }, .Redo) // Shift+Cmd+Z
+        v.key(ui.KeyIn.Char { ch: 111u32 }, ui.Mods { cmd: true }, .OpenDialog) // Cmd+O
+        v.key(ui.KeyIn.Char { ch: 101u32 }, ui.Mods { cmd: true }, .StartExport)// Cmd+E
+        v.key(ui.KeyIn.Char { ch: 118u32 }, ui.Mods { cmd: true }, .PastePath)  // Cmd+V
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelExport)
+
+        draw_toolbar(s, mut v, compact)
+        draw_error_banner(s, mut v)
+
+        if !s.has_media {
+            draw_empty_state(mut v)
+        } else if compact {
+            let sw = std.num.max<f32>(vp.w - 24.0, 480.0)
+            draw_main_stage(s, mut v, sw)
+            let tile_w = std.num.max<f32>((sw - 62.0) / 4.0, 120.0)
+            draw_cut_deck(s, mut v, 4u64, tile_w)
+            draw_timeline(s, mut v, vp.w - 24.0)
+        } else {
+            let stage_w = std.num.min<f32>(620.0, (vp.w - 36.0) * 0.50)
+            let deck_avail = std.num.max<f32>(vp.w - stage_w - 58.0, 320.0)
+            let tile_w = std.num.max<f32>((deck_avail - 42.0) / 3.0, 130.0)
+            v.row("workspace", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+                draw_main_stage(s, mut v, stage_w)
+                draw_cut_deck(s, mut v, 3u64, tile_w)
+            }
+            draw_timeline(s, mut v, vp.w - 24.0)
+        }
+
+        draw_footer(s, mut v)
+    }
+}
