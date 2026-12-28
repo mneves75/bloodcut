@@ -445,9 +445,9 @@ pub fn to_bc_ranges(ranges: [ResolvedRange]) -> Vec<BcRangeNs> {
     out
 }
 
-pub fn cut_page_count(total_cuts: u64) -> u64 {
+pub fn cut_page_count(total_cuts: u64, capacity: u64) -> u64 {
     if total_cuts == 0u64 { return 1u64 }
-    (total_cuts + MAX_PREVIEW_TILES - 1u64) / MAX_PREVIEW_TILES
+    1u64 + (total_cuts - 1u64) / std.num.max<u64>(capacity, 1u64)
 }
 
 /// Maps a 1.0 s (24 fps) splice-jump preview phase for proposed cut `cut_idx` using

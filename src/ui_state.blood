@@ -68,6 +68,7 @@ pub struct StudioState {
     pub preview_all: bool = false
     pub hovered_cut: Option<u64> = .None
     pub cut_page: u64 = 0u64
+    pub page_size: u64 = MAX_PREVIEW_TILES
     pub splice_phase_ms: u64 = 0u64
     pub last_tick_ns: u64 = 0u64
     pub export_phase: ExportPhase = .Idle
@@ -160,8 +161,20 @@ pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
     s.want_decode_page = true
 }
 
+pub fn StudioState.fit_deck(mut s: StudioState, w: f32, h: f32) {
+    let cols = cut_deck_cols_for_width(w)
+    // Reserve toolbar, page controls, transport, timeline and footer before sizing rows.
+    let rows = std.num.max<u64>(2u64, (std.num.max<f32>(h - 300.0, 0.0) / 154.0).to_u64())
+    let capacity = std.num.min<u64>(MAX_PREVIEW_TILES, rows * cols)
+    if capacity == s.page_size { return }
+    s.cut_page = s.cut_page * s.page_size / capacity
+    s.page_size = capacity
+    s.hovered_cut = .None
+    s.want_decode_page = true
+}
+
 pub fn StudioState.clamp_cut_page(mut s: StudioState) {
-    let pages = cut_page_count(s.plan.proposed_cut_count())
+    let pages = cut_page_count(s.plan.proposed_cut_count(), s.page_size)
     if s.cut_page >= pages {
         s.cut_page = pages - 1u64
     }
@@ -325,7 +338,7 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             }
         }
         .NextCutPage => {
-            let pages = cut_page_count(s.plan.proposed_cut_count())
+            let pages = cut_page_count(s.plan.proposed_cut_count(), s.page_size)
             if s.cut_page + 1u64 < pages {
                 s.cut_page += 1u64
                 s.hovered_cut = .None

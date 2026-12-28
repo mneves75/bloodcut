@@ -78,7 +78,7 @@ priv fn draw_toolbar(s: StudioState, mut v: ui.View<AppMsg>, compact: bool) {
             if s.has_media {
                 let hdr_tag = if s.media.is_hdr { " · HDR" } else { "" }
                 let meta_line = "${s.base_name()} · ${codec_name(s.media.codec)} ${s.media.width}x${s.media.height} · ${s.media.fps_num}/${s.media.fps_den} fps · ${s.media.keyframes_ns.len()} KF${hdr_tag}"
-                v.text("meta", meta_line, sub_st)
+                v.text_box("meta", meta_line, .Fill, .Fixed(14.0), sub_st)
             } else {
                 v.text("meta", "Local H.264 / HEVC · MP4 / MOV / M4V · zero network", sub_st)
             }
@@ -95,7 +95,7 @@ priv fn draw_toolbar(s: StudioState, mut v: ui.View<AppMsg>, compact: bool) {
             v.button_box("mode_fast", if compact { "Fast" } else { "Fast Copy" }, .Hug, .Hug, fast_st, .SetMode { mode: .FastCopy })
             v.button_box("mode_precise", if compact { "Precise" } else { "Precise Export" }, .Hug, .Hug, precise_st, .SetMode { mode: .PreciseExport })
         }
-        v.button_box("export", if s.exporting() { "Exporting…" } else { "Export…" }, .Hug, .Hug, export_st, .StartExport)
+        v.button_box("export", if s.exporting() { "Exporting…" } else { "Export…" }, .Fixed(96.0), .Hug, export_st, .StartExport)
     }
 }
 
@@ -170,8 +170,8 @@ priv fn draw_empty_state(mut v: ui.View<AppMsg>) {
 }
 
 priv fn draw_main_stage(s: StudioState, mut v: ui.View<AppMsg>, stage_w: f32) {
-    let stage_h = (stage_w - 20.0) * 9.0 / 16.0
-    let img_w = stage_w - 20.0
+    let stage_h = std.num.min<f32>((stage_w - 20.0) * 9.0 / 16.0, v.vp().h - 337.0)
+    let img_w = stage_h * 16.0 / 9.0
     let panel_st = v.style(ui.Style {
         bg: .Some(c_surface()),
         border_w: 1.0,
@@ -230,7 +230,7 @@ priv fn draw_main_stage(s: StudioState, mut v: ui.View<AppMsg>, stage_w: f32) {
         v.row("transport", ui.Box { gap: 5.0, align: .Center }) { mut v =>
             v.button_box("kf_prev", "‹ KF", .Hug, .Hug, btn_st, .StepKeyframe { forward: false })
             v.button_box("fr_prev", "‹ 1f", .Hug, .Hug, btn_st, .StepFrame { delta: -1i64 })
-            v.button_box("play", if s.playing { "Pause" } else { "Play" }, .Hug, .Hug, btn_st, .TogglePlay)
+            v.button_box("play", if s.playing { "Pause" } else { "Play" }, .Fixed(52.0), .Hug, btn_st, .TogglePlay)
             v.button_box("fr_next", "1f ›", .Hug, .Hug, btn_st, .StepFrame { delta: 1i64 })
             v.button_box("kf_next", "KF ›", .Hug, .Hug, btn_st, .StepKeyframe { forward: true })
             v.spacer("tr_sp", .Fill, .Fixed(1.0))
@@ -249,9 +249,9 @@ pub fn cut_deck_cols_for_width(vp_w: f32) -> u64 {
 pub fn hovered_cut_index_for_width(hov: ui.Id, vp_w: f32, s: StudioState) -> Option<u64> {
     if !s.has_media || hov == ui.Id.none() { return .None }
     let total = s.plan.proposed_cut_count()
-    let start_ix = s.cut_page * MAX_PREVIEW_TILES
+    let start_ix = s.cut_page * s.page_size
     if total <= start_ix { return .None }
-    let shown = std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
+    let shown = std.num.min<u64>(total - start_ix, s.page_size)
     let deck_cols = cut_deck_cols_for_width(vp_w)
     let deck_id = ui.key("root").child("workspace").child("cut_deck")
     for local_ix in 0..shown {
@@ -273,7 +273,7 @@ pub fn hovered_cut_index_for_width(hov: ui.Id, vp_w: f32, s: StudioState) -> Opt
 }
 
 priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, tile_w: f32) {
-    let tile_h = tile_w * 9.0 / 16.0
+    let tile_h = std.num.min<f32>(tile_w * 9.0 / 16.0, 100.0)
     let panel_st = v.style(ui.Style {
         bg: .Some(c_surface()),
         border_w: 1.0,
@@ -285,7 +285,7 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
     let muted_st = v.style(ui.Style { color: .Some(c_muted()), font: mono_font(11.0) })
     let cuts = s.plan.proposed_cut_indices()
     let total = cuts.len()
-    let pages = cut_page_count(total)
+    let pages = cut_page_count(total, s.page_size)
     let preview_active = s.is_preview_active()
     let active_btn_st = v.style(ui.Style {
         bg: .Some(if s.preview_all { c_crimson_soft() } else { c_bar() }),
@@ -315,7 +315,7 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                 v.text("pg_lbl", "${s.cut_page + 1u64}/${pages}", muted_st)
                 v.button_box("pg_next", "›", .Hug, .Hug, page_btn_st, .NextCutPage)
             }
-            v.button_box("prev_all", if preview_active { "Preview Live" } else { "Preview All" }, .Hug, .Hug, active_btn_st, .TogglePreviewAll)
+            v.button_box("prev_all", if s.preview_all { "Stop Preview" } else { "Preview All" }, .Fixed(100.0), .Hug, active_btn_st, .TogglePreviewAll)
         }
         if total == 0u64 {
             v.col("no_cuts", ui.Box { h: .Fixed(180.0), align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
@@ -325,9 +325,9 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
             return
         }
 
-        let start_ix = s.cut_page * MAX_PREVIEW_TILES
+        let start_ix = s.cut_page * s.page_size
         let remaining = if total > start_ix { total - start_ix } else { 0u64 }
-        let shown = std.num.min<u64>(remaining, MAX_PREVIEW_TILES)
+        let shown = std.num.min<u64>(remaining, s.page_size)
         let rows = (shown + deck_cols - 1u64) / deck_cols
 
         for r in 0..rows {
@@ -345,7 +345,7 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                     let card_st = v.style(ui.Style {
                         bg: .Some(c_bar()),
                         hover_bg: .Some(ui.Color.srgb(40u8, 44u8, 52u8, 1.0)),
-                        border_w: if flash { 2.0 } else { 1.0 },
+                        border_w: 1.0,
                         border: .Some(card_border),
                         radius: 5.0,
                         pad: ui.Insets.all(5.0),
@@ -370,7 +370,8 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                         if s.preview_ready {
                             v.image("tile_${local_ix}", ui.Size { w: tile_w, h: tile_h }, ui.ImageId.external(s.cut_slots[local_ix]))
                         } else {
-                            v.spacer("tile_${local_ix}", .Fixed(tile_w), .Fixed(tile_h))
+                            let poster = std.num.min<u64>(seg.start_ns * THUMB_COUNT / s.media.duration_ns, THUMB_COUNT - 1u64)
+                            v.image("tile_${local_ix}", ui.Size { w: tile_w, h: tile_h }, s.thumbs[poster])
                         }
                         v.row("cmeta_${local_ix}", ui.Box { gap: 4.0, align: .Center }) { mut v =>
                             v.text("cr_${local_ix}", "${format_timecode_ns(seg.start_ns)}", meta_st)
@@ -384,6 +385,8 @@ priv fn draw_cut_deck(s: StudioState, mut v: ui.View<AppMsg>, deck_cols: u64, ti
                         } else if s.mode is .FastCopy && sample.snap_delta_ns > 0u64 {
                             let d_st = v.style(ui.Style { color: .Some(c_emerald()), font: mono_font(10.0) })
                             v.text("cd_${local_ix}", "Fast snap -${sample.snap_delta_ns / 1000000u64}ms", d_st)
+                        } else {
+                            v.text("cd_${local_ix}", if s.mode is .FastCopy { "Keyframe aligned" } else { "Precise cut" }, muted_st)
                         }
                     }
                 }
@@ -442,7 +445,8 @@ priv fn draw_timeline(s: StudioState, mut v: ui.View<AppMsg>, total_w: f32) {
                 let kf_st = ui.canvas.StrokeStyle { width: 1.5, ink: c_emerald(), caps: ui.CAP_ROUND }
                 let max_ticks = std.num.min<u64>(kfs.len(), 64u64)
                 for i in 0..max_ticks {
-                    let x = (kfs[i].to_f32() / dur_f) * strip_w
+                    let ix = i * (kfs.len() - 1u64) / std.num.max<u64>(max_ticks - 1u64, 1u64)
+                    let x = (kfs[ix].to_f32() / dur_f) * strip_w
                     c.line(ui.canvas.Pt.new(x, 0.0), ui.canvas.Pt.new(x, 12.0), kf_st)
                 }
                 // Crimson playhead
@@ -493,8 +497,8 @@ priv fn draw_footer(s: StudioState, mut v: ui.View<AppMsg>) {
             let m_lbl = if r.mode is .FastCopy { "Fast Copy" } else { "Precise Export" }
             let warn = if r.hdr_downconverted { " · HDR→SDR" } else { "" }
             let aud = if r.extra_audio_tracks_dropped > 0u32 { " · ${r.extra_audio_tracks_dropped} extra audio dropped" } else { "" }
-            v.text("rcpt", "Receipt: ${m_lbl} · ${r.elapsed_ms}ms · ${format_bytes_mb(r.output_bytes)} (${pct}% of src)${warn}${aud}", fast_st)
-            v.spacer("ft_sp", .Fill, .Fixed(1.0))
+            let snap = if r.mode is .FastCopy { " · Δ -${r.max_snap_delta_ns / 1000000u64}ms · ${r.cuts_collapsed} collapsed · +${r.total_restored_ns / 1000000u64}ms" } else { "" }
+            v.text_box("rcpt", "${m_lbl} · ${format_timecode_ns(r.output_dur_ns)} · ${r.elapsed_ms}ms · ${format_bytes_mb(r.output_bytes)} (${pct}%)${snap}${warn}${aud}", .Fill, .Hug, fast_st)
             v.button_box("reveal", "Reveal in Finder", .Hug, .Hug, btn_st, .RevealLastExport)
             v.button_box("rcpt_x", "Close", .Hug, .Hug, btn_st, .DismissReceipt)
         } else if s.has_media {
@@ -555,11 +559,11 @@ pub fn draw_studio(s: StudioState, mut v: ui.View<AppMsg>) {
                 std.num.min<f32>(620.0, (vp.w - 36.0) * 0.50)
             }
             let deck_avail = std.num.max<f32>(vp.w - stage_w - 58.0, if compact { 260.0 } else { 320.0 })
-            let tile_w = if compact {
+            let tile_w = std.num.min<f32>(180.0, if compact {
                 std.num.max<f32>((deck_avail - 28.0) / deck_cols.to_f32(), 120.0)
             } else {
                 std.num.max<f32>((deck_avail - 42.0) / deck_cols.to_f32(), 130.0)
-            }
+            })
             v.row("workspace", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
                 draw_main_stage(s, mut v, stage_w)
                 draw_cut_deck(s, mut v, deck_cols, tile_w)

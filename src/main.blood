@@ -92,7 +92,7 @@ priv fn release_page(mut pages: Vec<objc.Retained<objc.AnyObj>>) needs { objc.Ob
 
 priv fn start_previews(sess: MediaSession, s: StudioState) -> Option<objc.Retained<objc.AnyObj>> needs { AvfShim } {
     let times: Vec<u64> = []
-    let start_ix = s.cut_page * MAX_PREVIEW_TILES
+    let start_ix = s.cut_page * s.page_size
     for i in 0..visible_cut_count(s) {
         for k in 0..SPLICE_FRAMES {
             let ms = (k * SPLICE_WINDOW_MS + SPLICE_FRAMES - 1u64) / SPLICE_FRAMES
@@ -125,9 +125,9 @@ priv fn upload_previews(mut sh: ui.Window, s: StudioState, page: objc.Retained<o
 
 priv fn visible_cut_count(s: StudioState) -> u64 {
     let total = s.plan.proposed_cut_count()
-    let start_ix = s.cut_page * MAX_PREVIEW_TILES
+    let start_ix = s.cut_page * s.page_size
     if total <= start_ix { return 0u64 }
-    std.num.min<u64>(total - start_ix, MAX_PREVIEW_TILES)
+    std.num.min<u64>(total - start_ix, s.page_size)
 }
 
 priv fn try_load_media(
@@ -346,6 +346,7 @@ priv fn run_bench(
 
     let state = StudioState.new()
     state.load_media(move meta)
+    state.fit_deck(win_w, win_h)
     // Populate proposed cuts for realistic simultaneous hover-to-preview benchmarking.
     let dur = state.media.duration_ns
     let cuts_to_make = std.num.max<u64>(num_cuts, 1u64)
@@ -479,6 +480,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         if !open { break }
 
         // 2. Sync live hover over any Cut Card using shared layout geometry.
+        state.fit_deck(scene.vp().w, scene.vp().h)
         let hov_cut = hovered_cut_index_for_width(scene.hovered(), scene.vp().w, state)
         if hov_cut != state.hovered_cut {
             state.hovered_cut = hov_cut
@@ -486,7 +488,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         }
 
         // 3. Advance playback & 24 fps splice preview clock.
-        if state.playing || (state.is_preview_active() && state.plan.proposed_cut_count() > 0u64) {
+        if state.playing || state.is_preview_active() {
             let c = ui.Cmds.new<AppMsg>()
             let _ = update_studio(mut state, .Tick { now_ns: std.perf.now_ns() }, move c)
             scene.invalidate()
@@ -693,7 +695,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
             state.preview_ready = false
             last_frame = SPLICE_FRAMES
         }
-        if state.is_preview_active() && !state.preview_failed && sess_vec.len_linear() > 0u64 {
+        if state.is_preview_active() && sess_vec.len_linear() > 0u64 {
             if pages.len_linear() == 0u64 {
                 let active = sess_vec.view_linear()[0]
                 match start_previews(active, state) {
