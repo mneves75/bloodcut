@@ -51,6 +51,13 @@ pub struct ExportReceipt {
     pub hdr_downconverted: bool
 }
 
+@derive(Copy, Eq, Show)
+pub enum ExportPhase {
+    Idle
+    Running
+    Cancelling
+}
+
 pub struct StudioState {
     pub has_media: bool = false
     pub media: MediaMeta
@@ -63,10 +70,7 @@ pub struct StudioState {
     pub cut_page: u64 = 0u64
     pub splice_phase_ms: u64 = 0u64
     pub last_tick_ns: u64 = 0u64
-    pub last_scrub_ns: u64 = 0u64
-    pub loading: bool = false
-    pub loading_msg: str = ""
-    pub exporting: bool = false
+    pub export_phase: ExportPhase = .Idle
     pub export_permille: u32 = 0u32
     pub error_msg: str = ""
     pub status_msg: str = ""
@@ -128,8 +132,12 @@ pub fn StudioState.new() -> StudioState {
     }
 }
 
+pub fn StudioState.exporting(s: StudioState) -> bool {
+    !(s.export_phase is .Idle)
+}
+
 pub fn StudioState.is_preview_active(s: StudioState) -> bool {
-    s.preview_all || s.hovered_cut is .Some(_)
+    (s.preview_all || s.hovered_cut is .Some(_)) && s.plan.proposed_cut_count() > 0u64
 }
 
 pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
@@ -143,8 +151,7 @@ pub fn StudioState.load_media(mut s: StudioState, move m: MediaMeta) {
     s.hovered_cut = .None
     s.cut_page = 0u64
     s.splice_phase_ms = 0u64
-    s.loading = false
-    s.loading_msg = ""
+    s.last_tick_ns = 0u64
     s.error_msg = ""
     s.receipt = .None
     s.status_msg = "Ready"
@@ -173,10 +180,10 @@ pub fn StudioState.base_name(s: StudioState) -> str {
 pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<AppMsg>) -> ui.Cmds<AppMsg> {
     match msg {
         .Noop => ()
-        .OpenDialog => { s.want_open_dialog = true }
-        .PastePath => { s.want_paste_path = true }
+        .OpenDialog => { s.want_open_dialog = !s.exporting() }
+        .PastePath => { s.want_paste_path = !s.exporting() }
         .AutoPauses => {
-            if s.has_media && !s.exporting {
+            if s.has_media && !s.exporting() {
                 s.want_auto_pauses = true
                 s.status_msg = "Scanning audio pauses…"
             }
@@ -242,7 +249,7 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             }
         }
         .StartExport => {
-            if s.has_media && !s.exporting {
+            if s.has_media && !s.exporting() {
                 if s.plan.kept_duration_ns() == 0u64 {
                     s.error_msg = "Cannot export: all segments are marked as Cut."
                 } else {
@@ -251,7 +258,8 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
             }
         }
         .CancelExport => {
-            if s.exporting {
+            if s.export_phase is .Running {
+                s.export_phase = .Cancelling
                 s.want_cancel_export = true
                 s.status_msg = "Cancelling export…"
             }
@@ -345,7 +353,7 @@ pub fn update_studio(mut s: StudioState, move msg: AppMsg, move cmds: ui.Cmds<Ap
                 16666667u64
             }
             s.last_tick_ns = now_ns
-            if s.is_preview_active() && s.plan.proposed_cut_count() > 0u64 {
+            if s.is_preview_active() {
                 s.splice_phase_ms = (s.splice_phase_ms + (dt_ns / 1000000u64)) % SPLICE_WINDOW_MS
             }
             if s.playing && s.has_media {

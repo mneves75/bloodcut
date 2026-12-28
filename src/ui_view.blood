@@ -62,11 +62,11 @@ priv fn draw_toolbar(s: StudioState, mut v: ui.View<AppMsg>, compact: bool) {
         font: mono_font(12.0),
     })
     let export_st = v.style(ui.Style {
-        bg: .Some(if s.has_media && !s.exporting { c_crimson() } else { c_surface() }),
+        bg: .Some(if s.has_media && !s.exporting() { c_crimson() } else { c_surface() }),
         hover_bg: .Some(ui.Color.srgb(242u8, 72u8, 84u8, 1.0)),
         border_w: 1.0,
-        border: .Some(if s.has_media && !s.exporting { c_crimson() } else { c_border() }),
-        color: .Some(if s.has_media && !s.exporting { c_text() } else { c_muted() }),
+        border: .Some(if s.has_media && !s.exporting() { c_crimson() } else { c_border() }),
+        color: .Some(if s.has_media && !s.exporting() { c_text() } else { c_muted() }),
         radius: 5.0,
         pad: ui.Insets.xy(12.0, 6.0),
         font: mono_font(12.0),
@@ -95,7 +95,7 @@ priv fn draw_toolbar(s: StudioState, mut v: ui.View<AppMsg>, compact: bool) {
             v.button_box("mode_fast", if compact { "Fast" } else { "Fast Copy" }, .Hug, .Hug, fast_st, .SetMode { mode: .FastCopy })
             v.button_box("mode_precise", if compact { "Precise" } else { "Precise Export" }, .Hug, .Hug, precise_st, .SetMode { mode: .PreciseExport })
         }
-        v.button_box("export", if s.exporting { "Exporting…" } else { "Export…" }, .Hug, .Hug, export_st, .StartExport)
+        v.button_box("export", if s.exporting() { "Exporting…" } else { "Export…" }, .Hug, .Hug, export_st, .StartExport)
     }
 }
 
@@ -477,9 +477,13 @@ priv fn draw_footer(s: StudioState, mut v: ui.View<AppMsg>) {
     })
 
     v.row("footer", ui.Box { gap: 12.0, align: .Center, style: foot_st }) { mut v =>
-        if s.exporting {
-            v.text("exp_prog", "Exporting ${s.export_permille / 10u32}%", fast_st)
-            v.button_box("exp_cancel", "Cancel Export", .Hug, .Hug, btn_st, .CancelExport)
+        if s.exporting() {
+            if s.export_phase is .Cancelling {
+                v.text("cancelling", "Cancelling export…", txt_st)
+            } else {
+                v.button_box("exp_cancel", "Cancel Export", .Hug, .Hug, btn_st, .CancelExport)
+                v.text("exp_prog", "Exporting ${s.export_permille / 10u32}%", fast_st)
+            }
         } else if s.receipt is .Some(r) {
             let pct = if r.source_bytes > 0u64 { (r.output_bytes * 100u64) / r.source_bytes } else { 0u64 }
             let m_lbl = if r.mode is .FastCopy { "Fast Copy" } else { "Precise Export" }
@@ -492,7 +496,7 @@ priv fn draw_footer(s: StudioState, mut v: ui.View<AppMsg>) {
         } else if s.has_media {
             if s.mode is .FastCopy {
                 let fp = s.plan.resolve_fast_copy(s.media.keyframes_ns.view_of())
-                let ov = if fp.cuts_collapsed > 0u64 {
+                let ov = if fp.total_restored_ns > 0u64 {
                     " · ${fp.cuts_collapsed} cut(s) collapsed (+${fp.total_restored_ns / 1000000u64}ms restored)"
                 } else {
                     ""

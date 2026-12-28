@@ -127,49 +127,35 @@ pub fn align_cut_ns(m: MediaMeta, raw_ns: u64) -> u64 {
     }
 }
 
-pub fn nearest_keyframe_before(keyframes: [u64], t_ns: u64) -> u64 {
-    let best: u64 = 0u64
-    for kf in keyframes {
-        if kf <= t_ns {
-            best = kf
-        }
+// The bridge returns sorted, deduplicated presentation timestamps.
+priv fn upper_bound(keys: [u64], t: u64) -> u64 {
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if keys[mid] <= t { lo = mid + 1u64 } else { hi = mid }
     }
-    best
+    lo
+}
+
+pub fn nearest_keyframe_before(keyframes: [u64], t_ns: u64) -> u64 {
+    let i = upper_bound(keyframes, t_ns)
+    if i == 0u64 { 0u64 } else { keyframes[i - 1u64] }
 }
 
 pub fn nearest_keyframe_after(keyframes: [u64], t_ns: u64) -> u64 {
-    for kf in keyframes {
-        if kf > t_ns {
-            return kf
-        }
-    }
-    if keyframes.len() > 0u64 {
-        keyframes[keyframes.len() - 1u64]
-    } else {
-        t_ns
-    }
+    if keyframes.len() == 0u64 { return t_ns }
+    keyframes[std.num.min<u64>(upper_bound(keyframes, t_ns), keyframes.len() - 1u64)]
 }
 
 pub fn step_keyframe_ns(keyframes: [u64], cur_ns: u64, forward: bool, duration_ns: u64) -> u64 {
-    if keyframes.len() == 0u64 {
-        return std.num.min<u64>(cur_ns, duration_ns)
+    if keyframes.len() == 0u64 { return std.num.min<u64>(cur_ns, duration_ns) }
+    if !forward {
+        if cur_ns == 0u64 { return 0u64 }
+        return nearest_keyframe_before(keyframes, cur_ns - 1u64)
     }
-    if forward {
-        for kf in keyframes {
-            if kf > cur_ns {
-                return std.num.min<u64>(kf, duration_ns)
-            }
-        }
-        duration_ns
-    } else {
-        let best: u64 = 0u64
-        for kf in keyframes {
-            if kf < cur_ns {
-                best = kf
-            }
-        }
-        best
-    }
+    let i = upper_bound(keyframes, cur_ns)
+    if i == keyframes.len() { duration_ns } else { std.num.min<u64>(keyframes[i], duration_ns) }
 }
 
 pub struct CutPlan {
@@ -402,10 +388,18 @@ pub fn CutPlan.resolve_fast_copy(p: CutPlan, keyframes: [u64]) -> FastCopyPlan {
     let out: Vec<ResolvedRange> = []
     let max_delta: u64 = 0u64
     let collapsed: u64 = 0u64
-    let restored: u64 = 0u64
+    let requested: u64 = 0u64
 
     for s in p.segments {
         if !s.keep || s.end_ns <= s.start_ns { continue }
+        requested += s.end_ns - s.start_ns
+        // A split inside continuous kept footage is not a cut or a new seek.
+        if out.len() > 0u64 && out[out.len() - 1u64].end_ns == s.start_ns {
+            let i = out.len() - 1u64
+            out[i].end_ns = s.end_ns
+            out[i].req_end_ns = s.end_ns
+            continue
+        }
         let snapped = nearest_keyframe_before(keyframes, s.start_ns)
         let delta = std.u64.saturating_sub(s.start_ns, snapped)
         if delta > max_delta { max_delta = delta }
@@ -416,14 +410,8 @@ pub fn CutPlan.resolve_fast_copy(p: CutPlan, keyframes: [u64]) -> FastCopyPlan {
             if snapped <= prev.end_ns {
                 // Backward snap reached back into the previous kept range — merge instead of duplicating frames!
                 collapsed += 1u64
-                restored += std.u64.saturating_sub(s.start_ns, prev.end_ns)
-                out[last_ix] = ResolvedRange {
-                    start_ns: prev.start_ns,
-                    end_ns: std.num.max<u64>(prev.end_ns, s.end_ns),
-                    req_start_ns: prev.req_start_ns,
-                    req_end_ns: std.num.max<u64>(prev.req_end_ns, s.end_ns),
-                    snap_delta_start_ns: std.num.max<u64>(prev.snap_delta_start_ns, delta),
-                }
+                out[last_ix].end_ns = s.end_ns
+                out[last_ix].req_end_ns = s.end_ns
                 continue
             }
         }
@@ -444,7 +432,7 @@ pub fn CutPlan.resolve_fast_copy(p: CutPlan, keyframes: [u64]) -> FastCopyPlan {
         ranges: out,
         max_snap_delta_ns: max_delta,
         cuts_collapsed: collapsed,
-        total_restored_ns: restored,
+        total_restored_ns: std.u64.saturating_sub(kept, requested),
         kept_duration_ns: kept,
     }
 }

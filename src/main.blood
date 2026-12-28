@@ -269,19 +269,18 @@ priv fn default_export_name(src_path: str, mode: ExportMode) -> str {
 
 priv fn parse_ranges_csv(spec: str, dur_ns: u64) -> Vec<BcRangeNs> {
     let out: Vec<BcRangeNs> = []
+    let cursor = 0u64
     for part in spec.split(",") {
-        let trimmed = part.trim()
-        if trimmed.is_empty() { continue }
-        let bounds = trimmed.split("-")
-        if bounds.len() == 2u64 {
-            let a_ms = parse_u64_arg(bounds[0])
-            let b_ms = parse_u64_arg(bounds[1])
-            let a_ns = a_ms * 1000000u64
-            let b_ns = std.num.min<u64>(b_ms * 1000000u64, dur_ns)
-            if b_ns > a_ns {
-                out.push(BcRangeNs { start_ns: a_ns, end_ns: b_ns })
-            }
-        }
+        let bounds = part.trim().split("-")
+        if bounds.len() != 2u64 { return [] }
+        let a = std.num.parse_u64(bounds[0]) catch { _ => return [] }
+        let b = std.num.parse_u64(bounds[1]) catch { _ => return [] }
+        if a >= b || b > 18446744073709u64 { return [] }
+        let start_ns = a * 1000000u64
+        let end_ns = std.num.min<u64>(b * 1000000u64, dur_ns)
+        if start_ns < cursor || start_ns >= end_ns { return [] }
+        out.push(BcRangeNs { start_ns, end_ns })
+        cursor = end_ns
     }
     out
 }
@@ -327,7 +326,7 @@ priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrit
         std.sys.Stdio.eprintln("ERROR target: ${msg}")
         return 2u8
     }
-    let (sess, meta) = open_media_and_meta(src) catch {
+    let sess = MediaSession.open(src) catch {
         MediaError { code, message } => {
             std.sys.Stdio.eprintln("ERROR open (${code}): ${message}")
             return 2u8
@@ -335,7 +334,7 @@ priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrit
     }
     defer sess.close()
 
-    let raw_ranges = parse_ranges_csv(spec, meta.duration_ns)
+    let raw_ranges = parse_ranges_csv(spec, sess.info.duration_ns)
     if raw_ranges.len() == 0u64 {
         std.sys.Stdio.eprintln("ERROR: invalid ranges")
         return 2u8
@@ -357,84 +356,47 @@ priv fn run_export_cli(src: str, dst: str, spec: str, fast: bool, allow_overwrit
     }
     defer AvfShim.job_destroy(job)
 
+    let ranges = raw_ranges
+    let details = "Precise Export (VideoToolbox) hdr_downconverted=${sess.info.is_hdr}"
     if fast {
-        // Build CutPlan so overlap resolution and disclosure use the exact same engine as the UI.
-        let plan = CutPlan.new(meta.duration_ns)
-        let segs: Vec<CutSegment> = []
-        let cursor: u64 = 0u64
-        for r in raw_ranges {
-            if r.start_ns > cursor {
-                segs.push(CutSegment { start_ns: cursor, end_ns: r.start_ns, keep: false, origin: .Manual })
+        let keys = sess.scan_keyframes() catch {
+            MediaError { code, message } => {
+                std.sys.Stdio.eprintln("ERROR keyframes (${code}): ${message}")
+                return 2u8
             }
-            segs.push(CutSegment { start_ns: r.start_ns, end_ns: r.end_ns, keep: true, origin: .Manual })
-            cursor = r.end_ns
         }
-        if cursor < meta.duration_ns {
-            segs.push(CutSegment { start_ns: cursor, end_ns: meta.duration_ns, keep: false, origin: .Manual })
+        let plan = CutPlan.new(sess.info.duration_ns)
+        plan.segments.clear()
+        for r in ranges {
+            plan.segments.push(CutSegment { start_ns: r.start_ns, end_ns: r.end_ns, keep: true })
         }
-        plan.segments = segs
-        let fp = plan.resolve_fast_copy(meta.keyframes_ns.view_of())
+        let fp = plan.resolve_fast_copy(keys.view_of())
         for rr in fp.ranges {
             write_line("SNAP req_ms=${rr.req_start_ns / 1000000u64}..${rr.req_end_ns / 1000000u64} snapped_ms=${rr.start_ns / 1000000u64}..${rr.end_ns / 1000000u64} delta_ms=-${rr.snap_delta_start_ns / 1000000u64}\n")
         }
         if fp.cuts_collapsed > 0u64 {
             write_line("OVERLAP cuts_collapsed=${fp.cuts_collapsed} restored_ms=${fp.total_restored_ns / 1000000u64}\n")
         }
-        let bc = to_bc_ranges(fp.ranges.view_of())
-        let start_rc = sess.start_export_async(job, dst, bc.view_of(), true, out_cont, allow_overwrite, 0u64, 0u64)
-        if start_rc != BC_OK {
-            std.sys.Stdio.eprintln("ERROR export (${start_rc}): failed to start async export")
-            return 3u8
-        }
-        AvfShim.job_wait(job)
-        let out_bytes: u64 = 0u64
-        let elapsed_ms: u64 = 0u64
-        let err_buf: Vec<u8> = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
-        let err_len: u64 = 0u64
-        let pst = {
-            let es = err_buf.slice_mut(0u64, ERR_BUF_BYTES)
-            AvfShim.job_poll(job, mut out_bytes, mut elapsed_ms, mut es, mut err_len)
-        }
-        if pst != 1i32 {
-            let n = std.num.min<u64>(err_len, ERR_BUF_BYTES)
-            let msg = if n > 0u64 {
-                std.text.from_utf8_slice(err_buf.view_of()[0..n]) catch { _ => "fast copy export failed" }
-            } else {
-                "fast copy export failed"
-            }
-            std.sys.Stdio.eprintln("ERROR export: ${msg}")
-            return 3u8
-        }
-        write_line("EXPORT mode=Fast Copy (AVAssetExportPresetPassthrough) elapsed_ms=${elapsed_ms} out_bytes=${out_bytes} src_bytes=${sess.info.file_size_bytes} max_snap_ms=${fp.max_snap_delta_ns / 1000000u64} cuts_collapsed=${fp.cuts_collapsed} extra_audio_dropped=${extra_audio}\n")
-        0u8
-    } else {
-        let start_rc = sess.start_export_async(job, dst, raw_ranges.view_of(), false, out_cont, allow_overwrite, 0u64, 0u64)
-        if start_rc != BC_OK {
-            std.sys.Stdio.eprintln("ERROR export (${start_rc}): failed to start async export")
-            return 3u8
-        }
-        AvfShim.job_wait(job)
-        let out_bytes: u64 = 0u64
-        let elapsed_ms: u64 = 0u64
-        let err_buf: Vec<u8> = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
-        let err_len: u64 = 0u64
-        let pst = {
-            let es = err_buf.slice_mut(0u64, ERR_BUF_BYTES)
-            AvfShim.job_poll(job, mut out_bytes, mut elapsed_ms, mut es, mut err_len)
-        }
-        if pst != 1i32 {
-            let n = std.num.min<u64>(err_len, ERR_BUF_BYTES)
-            let msg = if n > 0u64 {
-                std.text.from_utf8_slice(err_buf.view_of()[0..n]) catch { _ => "precise export failed" }
-            } else {
-                "precise export failed"
-            }
-            std.sys.Stdio.eprintln("ERROR export: ${msg}")
-            return 3u8
-        }
-        write_line("EXPORT mode=Precise Export (VideoToolbox) elapsed_ms=${elapsed_ms} out_bytes=${out_bytes} src_bytes=${sess.info.file_size_bytes} hdr_downconverted=${sess.info.is_hdr} extra_audio_dropped=${extra_audio}\n")
-        0u8
+        details = "Fast Copy (AVAssetExportPresetPassthrough) max_snap_ms=${fp.max_snap_delta_ns / 1000000u64} cuts_collapsed=${fp.cuts_collapsed} restored_ms=${fp.total_restored_ns / 1000000u64}"
+        ranges = to_bc_ranges(fp.ranges.view_of())
     }
+    let rc = sess.start_export_async(job, dst, ranges.view_of(), fast, out_cont, allow_overwrite, 0u64, 0u64)
+    if rc != BC_OK {
+        std.sys.Stdio.eprintln("ERROR export (${rc}): failed to start async export")
+        return 3u8
+    }
+    AvfShim.job_wait(job)
+    let out_bytes = 0u64
+    let elapsed_ms = 0u64
+    let err_buf = Vec.filled<u8>(ERR_BUF_BYTES, 0u8)
+    let err_len = 0u64
+    let es = err_buf.slice_mut(0u64, ERR_BUF_BYTES)
+    if AvfShim.job_poll(job, mut out_bytes, mut elapsed_ms, mut es, mut err_len) != 1i32 {
+        std.sys.Stdio.eprintln("ERROR export: ${err_text(err_buf.view_of(), err_len)}")
+        return 3u8
+    }
+    write_line("EXPORT mode=${details} elapsed_ms=${elapsed_ms} out_bytes=${out_bytes} src_bytes=${sess.info.file_size_bytes} extra_audio_dropped=${extra_audio}\n")
+    0u8
 }
 
 priv fn sort_u64(mut xs: Vec<u64>) {
@@ -529,7 +491,7 @@ priv fn run_bench(
     let t_prev0 = std.perf.now_ns()
     let pframes = std.num.max<u64>(preview_frames, 1u64)
     for fr in 0..pframes {
-        state.splice_phase_ms = ((fr * 1000u64) / SPLICE_FRAMES) % SPLICE_WINDOW_MS
+        state.splice_phase_ms = ((fr % SPLICE_FRAMES) * SPLICE_WINDOW_MS + SPLICE_FRAMES - 1u64) / SPLICE_FRAMES
         upload_cut_page_frames(mut sh, state, rings)
         scene.invalidate()
         let kind = scene.step_host_with(state, mut sh, draw_studio)
@@ -598,7 +560,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
     while open {
         // 1. Poll window events (shorter wait while incrementally decoding, animating preview, or exporting).
         let pending_ring = state.is_preview_active() && ring_has_pending_work(state, cut_rings)
-        let wait_ms: u64 = if pending_ring { 4u64 } else if state.is_preview_active() || state.playing || state.exporting { 16u64 } else { 100u64 }
+        let wait_ms: u64 = if pending_ring { 4u64 } else if state.is_preview_active() || state.playing || state.exporting() { 16u64 } else { 100u64 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
             sh.poll_inputs_with(wait_ms, mut into, mut scene, mut state, text, draw_studio, update_studio)
@@ -675,7 +637,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         }
         if state.want_export_dialog {
             state.want_export_dialog = false
-            if state.has_media && !state.exporting {
+            if state.has_media && !state.exporting() {
                 let save_opts = ui.desktop.SaveFileOptions {
                     title: .Some(if state.mode is .FastCopy { "Fast Copy Export" } else { "Precise Export (VideoToolbox)" }),
                     prompt: .Some("Export"),
@@ -741,7 +703,9 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                                     extra_audio_tracks_dropped: extra_a,
                                     hdr_downconverted: exp_mode is .PreciseExport && state.media.is_hdr,
                                 })
-                                state.exporting = true
+                                state.export_phase = .Running
+                                state.receipt = .None
+                                state.error_msg = ""
                                 state.export_permille = 0u32
                             }
                         }
@@ -752,7 +716,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         }
 
         // 5. Poll background export progress / completion.
-        if state.exporting && active_job_token != 0u64 {
+        if state.exporting() && active_job_token != 0u64 {
             let p = AvfShim.job_progress_permille(active_job_token)
             if p != state.export_permille {
                 state.export_permille = p
@@ -770,7 +734,8 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
                 AvfShim.job_wait(active_job_token)
                 AvfShim.job_destroy(active_job_token)
                 active_job_token = 0u64
-                state.exporting = false
+                state.export_phase = .Idle
+                state.status_msg = "Ready"
                 state.export_permille = 0u32
                 let pm_opt = std.mem.replace(mut pending_meta, .None)
                 if pst == 1i32 {
