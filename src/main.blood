@@ -66,16 +66,30 @@ priv fn release_old_thumbs(mut sh: ui.Window, mut s: StudioState) needs { ui.Win
     }
 }
 
-priv fn decode_thumbs(sess: MediaSession, mut sh: ui.Window, mut s: StudioState) -> u64 needs { AvfShim, ui.WindowHost } {
-    release_old_thumbs(mut sh, mut s)
-    let dur = sess.info.duration_ns
-    let t0 = std.perf.now_ns()
+priv fn start_thumbs(sess: MediaSession) -> Option<objc.Retained<objc.AnyObj>> needs { AvfShim } {
+    let times: Vec<u64> = []
     for i in 0..THUMB_COUNT {
-        let ts = if dur > 0u64 { (dur * i) / THUMB_COUNT } else { 0u64 }
-        let f = sess.decode_frame(ts, false, 192u32, 108u32, PIXEL_RGBA8) catch { _ => continue }
-        s.thumbs[i] = sh.upload_image(f.pixels.view_of(), f.width.to_u64(), f.height.to_u64())
+        times.push(sess.info.duration_ns * i / THUMB_COUNT)
     }
-    (std.perf.now_ns() - t0) / 1000000u64
+    sess.preview_page(times.view_of(), 1i32)
+}
+
+priv fn upload_thumbs(page: objc.Retained<objc.AnyObj>, mut sh: ui.Window, mut s: StudioState) -> bool needs { AvfShim, ui.WindowHost } {
+    let cap = 192u64 * 108u64 * 4u64
+    let pixels = Vec.filled<u8>(cap, 0u8)
+    for i in 0..THUMB_COUNT {
+        let width = 0u32
+        let height = 0u32
+        let rc = objc.with_id(page) { id =>
+            let px = pixels.slice_mut(0u64, cap)
+            AvfShim.preview_frame(id, i, mut px, mut width, mut height)
+        }
+        if rc != 1i32 { return false }
+        let n = width.to_u64() * height.to_u64() * 4u64
+        s.thumbs[i] = sh.upload_image(pixels.view_of()[0..n], width.to_u64(), height.to_u64())
+        if s.thumbs[i].is_none() { return false }
+    }
+    true
 }
 
 priv fn decode_main_frame(sess: MediaSession, mut sh: ui.Window, s: StudioState) needs { AvfShim, ui.WindowHost } {
@@ -101,7 +115,7 @@ priv fn start_previews(sess: MediaSession, s: StudioState) -> Option<objc.Retain
             times.push(std.num.min<u64>(sp.source_ns, std.u64.saturating_sub(s.media.duration_ns, 1000000u64)))
         }
     }
-    sess.preview_page(times.view_of())
+    sess.preview_page(times.view_of(), 0i32)
 }
 
 priv fn upload_previews(mut sh: ui.Window, s: StudioState, page: objc.Retained<objc.AnyObj>, mut pixels: Vec<u8>) -> u64 needs { AvfShim, ui.WindowHost } {
@@ -133,6 +147,7 @@ priv fn visible_cut_count(s: StudioState) -> u64 {
 priv fn try_load_media(
     path: str,
     mut sess_vec: Vec<MediaSession>,
+    mut thumbnails: Vec<objc.Retained<objc.AnyObj>>,
     mut sh: ui.Window,
     mut state: StudioState,
     mut scene: ui.Scene<AppMsg>,
@@ -149,7 +164,12 @@ priv fn try_load_media(
         state.load_media(move new_meta)
         if sess_vec.len_linear() > 0u64 {
             let active = sess_vec.view_linear()[0]
-            let _ = decode_thumbs(active, mut sh, mut state)
+            release_page(mut thumbnails)
+            release_old_thumbs(mut sh, mut state)
+            match start_thumbs(active) {
+                .Some(page) => thumbnails.push_linear(move page)
+                .None => { state.error_msg = "Could not start timeline previews." }
+            }
             decode_main_frame(active, mut sh, state)
             state.want_decode_main = false
         }
@@ -364,7 +384,14 @@ priv fn run_bench(
     state.preview_ready = true
     state.playhead_ns = dur / 3u64
 
-    let thumb_ms = decode_thumbs(sess, mut sh, mut state)
+    let t_thumb = std.perf.now_ns()
+    {
+        let .Some(thumbs) = start_thumbs(sess) else { return 5u8 }
+        defer objc.release(move thumbs)
+        let status = objc.with_id(thumbs) { id => AvfShim.preview_status(id, 1i32) }
+        if status != 1i32 || !upload_thumbs(thumbs, mut sh, mut state) { return 5u8 }
+    }
+    let thumb_ms = (std.perf.now_ns() - t_thumb) / 1000000u64
     let scene = ui.Scene.open<AppMsg>(128, win_w, win_h)
 
     // 20 scrub seek+decode+upload+present cycles -> p50 / p95 / mean / max
@@ -459,20 +486,21 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
     let text = ui.OutlineText { advance: 7.5 }
     let sess_vec: Vec<MediaSession> = Vec.new_linear<MediaSession>()
     let pages = Vec.new_linear<objc.Retained<objc.AnyObj>>()
+    let thumbnails = Vec.new_linear<objc.Retained<objc.AnyObj>>()
     let pixels = Vec.filled<u8>(256u64 * 144u64 * 4u64, 0u8)
     let last_frame = SPLICE_FRAMES
     let active_job_token: u64 = 0u64
     let pending_meta: Option<PendingExportMeta> = .None
 
     if !initial_file.is_empty() {
-        try_load_media(initial_file, mut sess_vec, mut sh, mut state, mut scene)
+        try_load_media(initial_file, mut sess_vec, mut thumbnails, mut sh, mut state, mut scene)
     }
 
     let ev_buf: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let open = true
 
     while open {
-        let wait_ms = if state.is_preview_active() || state.playing || state.exporting() { 16u64 } else { 100u64 }
+        let wait_ms = if thumbnails.len_linear() > 0u64 || state.is_preview_active() || state.playing || state.exporting() { 16u64 } else { 100u64 }
         open = {
             let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
             sh.poll_inputs_with(wait_ms, mut into, mut scene, mut state, text, draw_studio, update_studio)
@@ -504,14 +532,14 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
             }
             let picked = ui.desktop.open_files(opts) catch { _ => .None }
             if picked is .Some(paths) && paths.len() > 0u64 {
-                try_load_media(paths[0], mut sess_vec, mut sh, mut state, mut scene)
+                try_load_media(paths[0], mut sess_vec, mut thumbnails, mut sh, mut state, mut scene)
             }
         }
         if state.want_paste_path {
             state.want_paste_path = false
             let pasted = ui.desktop.clipboard_read_files() catch { _ => [] }
             if pasted.len() > 0u64 {
-                try_load_media(pasted[0], mut sess_vec, mut sh, mut state, mut scene)
+                try_load_media(pasted[0], mut sess_vec, mut thumbnails, mut sh, mut state, mut scene)
             }
         }
         if state.want_auto_pauses {
@@ -680,6 +708,17 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         }
 
         // 6. Decode main preview frame & active cut page rings (24 fps) lazily.
+        if thumbnails.len_linear() > 0u64 {
+            let page = thumbnails.view_linear()[0]
+            let status = objc.with_id(page) { id => AvfShim.preview_status(id, 0i32) }
+            if status != 0i32 {
+                if status < 0i32 || !upload_thumbs(page, mut sh, mut state) {
+                    state.error_msg = "Could not decode the timeline previews."
+                }
+                release_page(mut thumbnails)
+                scene.invalidate()
+            }
+        }
         if state.want_decode_main {
             state.want_decode_main = false
             if sess_vec.len_linear() > 0u64 {
@@ -735,6 +774,7 @@ priv fn run_live_app(initial_file: str) -> u8 needs {
         AvfShim.job_destroy(active_job_token)
     }
     release_old_thumbs(mut sh, mut state)
+    thumbnails.drain_with() { move page => objc.release(move page) }
     pages.drain_with() { move page => objc.release(move page) }
     sess_vec.drain_with() { move active => active.close() }
     0u8

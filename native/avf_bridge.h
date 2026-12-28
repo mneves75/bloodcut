@@ -109,7 +109,7 @@ int32_t bc_avf_detect_silences(
 );
 
 // The caller owns the returned +1 page. Only benchmarks wait for completion.
-void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t count);
+void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t count, int32_t thumbnails);
 int32_t bc_avf_preview_status(const void *page, int32_t wait);
 int32_t bc_avf_preview_frame(const void *page, size_t index, uint8_t *dst, size_t cap, uint32_t *w, uint32_t *h);
 

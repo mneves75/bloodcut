@@ -917,15 +917,16 @@ static BOOL bc_draw_frame(CGImageRef image, int32_t order, uint8_t *pixels, size
 }
 @end
 
-void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t count) {
+void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t count, int32_t thumbnails) {
     @autoreleasepool {
         if (!asset || !times || !count || count > 12 * 24) return NULL;
         BCPreviewPage *page = [BCPreviewPage new];
         page.generator = [AVAssetImageGenerator assetImageGeneratorWithAsset:(__bridge AVAsset *)asset];
         page.generator.appliesPreferredTrackTransform = YES;
-        page.generator.maximumSize = CGSizeMake(256, 144);
-        page.generator.requestedTimeToleranceBefore = CMTimeMake(1, 48);
-        page.generator.requestedTimeToleranceAfter = CMTimeMake(1, 48);
+        page.generator.maximumSize = thumbnails ? CGSizeMake(192, 108) : CGSizeMake(256, 144);
+        CMTime tolerance = thumbnails ? CMTimeMake(150, 1000) : CMTimeMake(1, 48);
+        page.generator.requestedTimeToleranceBefore = tolerance;
+        page.generator.requestedTimeToleranceAfter = tolerance;
         page.frames = [NSMutableDictionary dictionary];
         page.pending = dispatch_group_create();
 
@@ -972,11 +973,11 @@ void *bc_avf_preview_create(const void *asset, const uint64_t *times, size_t cou
                         NSMutableData *data = nil;
                         if ((result == AVAssetImageGeneratorSucceeded || retryImage) && w && h && w <= 256 && h <= 144) {
                             data = [NSMutableData dataWithLength:w * h * 4];
-                            if (!bc_draw_frame(image, BC_PIXEL_BGRA8, data.mutableBytes, w, h)) data = nil;
+                            if (!bc_draw_frame(image, thumbnails ? BC_PIXEL_RGBA8 : BC_PIXEL_BGRA8, data.mutableBytes, w, h)) data = nil;
                         }
                         if (retryImage) CGImageRelease(retryImage);
                         // A shorter payload is LZ4. Incompressible frames stay raw.
-                        NSData *packed = [data compressedDataUsingAlgorithm:NSDataCompressionAlgorithmLZ4 error:NULL];
+                        NSData *packed = thumbnails ? nil : [data compressedDataUsingAlgorithm:NSDataCompressionAlgorithmLZ4 error:NULL];
                         @synchronized (target) {
                             if (!data || (target.width && (w != target.width || h != target.height))) {
                                 if (!target.failed) fprintf(stderr, "preview failed: time %.6f result %ld image %zux%zu last %zux%zu error %ld\n", CMTimeGetSeconds(requested), (long)result, w, h, target.width, target.height, (long)error.code);

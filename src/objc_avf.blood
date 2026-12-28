@@ -134,7 +134,7 @@ pub extern service AvfShim {
         mut err_len: u64,
     ) -> i32 = "bc_avf_detect_silences"
 
-    fn preview_create(asset: objc.Id<objc.AnyObj>, times: [u64]) -> Option<objc.Retained<objc.AnyObj>> = "bc_avf_preview_create"
+    fn preview_create(asset: objc.Id<objc.AnyObj>, times: [u64], thumbnails: i32) -> Option<objc.Retained<objc.AnyObj>> = "bc_avf_preview_create"
     fn preview_status(page: objc.Id<objc.AnyObj>, wait: i32) -> i32 = "bc_avf_preview_status"
     fn preview_frame(page: objc.Id<objc.AnyObj>, index: u64, mut pixels: [u8], mut w: u32, mut h: u32) -> i32 = "bc_avf_preview_frame"
 
@@ -472,8 +472,8 @@ pub fn MediaSession.detect_silences(s: MediaSession, threshold_db: f32, min_dur_
     buf
 }
 
-pub fn MediaSession.preview_page(s: MediaSession, times: [u64]) -> Option<objc.Retained<objc.AnyObj>> needs { AvfShim } {
-    objc.with_id(s.asset) { id => AvfShim.preview_create(id, times) }
+pub fn MediaSession.preview_page(s: MediaSession, times: [u64], thumbnails: i32) -> Option<objc.Retained<objc.AnyObj>> needs { AvfShim } {
+    objc.with_id(s.asset) { id => AvfShim.preview_create(id, times, thumbnails) }
 }
 
 pub fn MediaSession.decode_frame(
