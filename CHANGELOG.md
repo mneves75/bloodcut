@@ -4,6 +4,7 @@ All notable changes to BloodCut are documented in this file.
 
 ## [0.2.0] - Unreleased
 
+- Migrated toolchain and locked packages (`13` dependencies) from Blood `0.0.25` to `0.0.27` (`#fcb6d629`, store vintage `#b6a0044a`) on branch `feat/blood-0.0.27`. Declared direct `ui.tokens` dependency in `package.blood` (required by `0.0.27` `undeclared_dep` check for `ui.tokens.Theme`). Verified locked on macOS 27.3.1 arm64: focused `blood check` ok, `14/14` Blood tests passing, `everystate docs/model/Studio.tla` `216` distinct states / `0` errors, hardened-runtime `BloodCut.app` built and signed (`1,755,600 B`), `--probe` smoke check and corrupt-file negative control (`exit 2`) passing. Bare `blood check`/`blood lint` still report the same `7` upstream `pkg/objc` `std.Unsafe` refusals in `class_builder.blood`. Graphical benchmark was not re-run.
 - Batch cut previews and timeline thumbnails with AVFoundation. Share duplicate timestamps and retain compressed pixels only when smaller. Nine-cut preparation fell from 11,492 to 1,383 ms in the [three-run comparison](README.md#measurements-for-020).
 - Fit complete card rows above the timeline, keep transport and header controls stable, and preserve the visible range across resizes.
 - Reject malformed, unordered and overlapping CLI ranges. Preserve continuous splits and count restored footage once. Scan edit lists beyond the former 16-entry limit.

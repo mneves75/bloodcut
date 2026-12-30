@@ -1,8 +1,8 @@
 # BloodCut
 
-Native macOS video clipper written in [Blood](https://blood-lang.org) (`0.0.25`) — QuickTime immediacy, LosslessCut utility, and simultaneous hover-to-preview of proposed cuts.
+Native macOS video clipper written in [Blood](https://blood-lang.org) (`0.0.27`) — QuickTime immediacy, LosslessCut utility, and simultaneous hover-to-preview of proposed cuts.
 
-- **Local-only v1:** H.264 / HEVC in MP4, MOV, and M4V via `pkg/objc`, `pkg/timeline`, `pkg/ui`, `pkg/ui/desktop`, and Apple `AVFoundation` / `VideoToolbox`. `package.blood` omits `.Net` and `.Process` (zero network, zero TLS, zero accounts, zero runtime `ffmpeg` calls).
+- **Local-only v1:** H.264 / HEVC in MP4, MOV, and M4V via `pkg/objc`, `pkg/timeline`, `pkg/ui`, `pkg/ui/desktop`, `pkg/ui/tokens`, and Apple `AVFoundation` / `VideoToolbox`. `package.blood` omits `.Net` and `.Process` (zero network, zero TLS, zero accounts, zero runtime `ffmpeg` calls).
 - **Strict Export Mode separation:**
   - **Fast Copy** (emerald): keyframe-aligned lossless passthrough via `AVAssetExportPresetPassthrough`. Snaps kept segment starts backward to the prior IDR keyframe, explicitly merges overlapping snaps, discloses `Δ ms` / `cuts collapsed` / `restored ms`, and never silently re-encodes.
   - **Precise Export** (amber): frame-accurate VideoToolbox re-encode matching source codec and audio sample rate/channels (`1` or `2`). Never snaps boundaries to keyframes; explicitly warns when HDR input converts to 8-bit SDR.
@@ -11,7 +11,7 @@ Native macOS video clipper written in [Blood](https://blood-lang.org) (`0.0.25`)
 
 ## Build and verify
 
-Use macOS on Apple Silicon with Blood 0.0.25 and the macOS SDK. Verification uses ffmpeg, ffprobe, Python 3 and [Everystate](https://github.com/mattzcarey/everystate) 0.4.14. Only the display benchmark needs a graphical session.
+Use macOS on Apple Silicon with Blood 0.0.27 and the macOS SDK. Verification uses ffmpeg, ffprobe, Python 3 and [Everystate](https://github.com/mattzcarey/everystate) 0.4.14. Only the display benchmark needs a graphical session.
 
 ```sh
 export PATH="$HOME/.blood/bin:$PATH"
