@@ -1,5 +1,7 @@
 # BloodCut
 
+[![BloodPkg](https://bloodpkg.org/badge/mneves75/bloodcut.svg)](https://bloodpkg.org/pkg/mneves75/bloodcut/)
+
 Native macOS video clipper written in [Blood](https://blood-lang.org) (`0.0.25`) — QuickTime immediacy, LosslessCut utility, and simultaneous hover-to-preview of proposed cuts.
 
 - **Local-only v1:** H.264 / HEVC in MP4, MOV, and M4V via `pkg/objc`, `pkg/timeline`, `pkg/ui`, `pkg/ui/desktop`, and Apple `AVFoundation` / `VideoToolbox`. `package.blood` omits `.Net` and `.Process` (zero network, zero TLS, zero accounts, zero runtime `ffmpeg` calls).
